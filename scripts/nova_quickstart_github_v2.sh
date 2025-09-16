@@ -186,33 +186,26 @@ main() {
     step 2 7 "Install Nova CI-Rescue" "$ROCKET"
     python3 -m venv .venv && source .venv/bin/activate
     python3 -m pip install --quiet --upgrade pip
-    # Prefer PyPI; fall back to Cloudsmith if entitlement is provided via env
-    INSTALL_OK=0
+
     CLOUDSMITH_SOURCE="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-${OPENAI_ENTITLEMENT_TOKEN:-${NOVA_CLOUDSMITH_TOKEN:-}}}}"
-    set +e
-    INSTALL_OK=$?
-    if [ $INSTALL_OK -ne 0 ] && [ -n "$CLOUDSMITH_SOURCE" ]; then
-        INDEX_URL="https://dl.cloudsmith.io/${CLOUDSMITH_SOURCE}/nova/nova-ci-rescue/python/simple/"
+    if [ -z "$CLOUDSMITH_SOURCE" ]; then
+        warn "No Cloudsmith entitlement provided; running in stub mode (Nova install skipped)."
+        NOVA_STUB_MODE=true
+    else
+        info "Installing nova-ci-rescue via Cloudsmith index $CLOUDSMITH_SOURCE"
+        set +e
         python3 -m pip install --quiet --no-cache-dir nova-ci-rescue \
-            --index-url "$INDEX_URL" \
+            --index-url "https://dl.cloudsmith.io/${CLOUDSMITH_SOURCE}/nova/nova-ci-rescue/python/simple/" \
             --extra-index-url "https://pypi.org/simple" \
             2>&1 | grep -v "Requirement already satisfied"
         INSTALL_OK=$?
-    fi
-    set -e
-    if [ $INSTALL_OK -ne 0 ]; then
-        if [ -z "${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-}}" ]; then
-            warn "Nova install failed from PyPI (no Cloudsmith entitlement provided)."
-            warn "Continuing with stubbed Nova commands so the quickstart can proceed."
-            NOVA_STUB_MODE=true
-        else
-            echo
-            err "Nova install failed (PyPI and Cloudsmith)."
+        set -e
+        if [ $INSTALL_OK -ne 0 ]; then
+            err "Nova install failed using provided Cloudsmith entitlement."
             echo "  - Verify CLOUDSMITH_ENTITLEMENT (or CLOUDSMITH_TOKEN) is valid."
             echo "  - Otherwise try again later or contact support."
             exit 1
         fi
-    else
         NOVA_STUB_MODE=false
         ok "Nova installed"
     fi
@@ -312,6 +305,7 @@ EOF
     mkdir -p .github/workflows
     # Write sticky comment helper for CI to use
     mkdir -p scripts
+    if [ "${NOVA_STUB_MODE:-false}" != true ]; then
     cat > scripts/nova_sticky_comment.sh <<'STICKY'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -333,8 +327,50 @@ fi
 echo "Sticky comment updated."
 STICKY
     chmod +x scripts/nova_sticky_comment.sh
+    fi
 
     # Author a workflow inline that posts sticky status, runs tests, runs Nova, uploads artifacts
+    if [ "${NOVA_STUB_MODE:-false}" = true ]; then
+    cat > .github/workflows/nova.yml <<'YAML'
+name: Nova Demo CI (Stub)
+
+on:
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install test deps
+        run: |
+          python -m pip install -U pip
+          pip install pytest pytest-json-report
+
+      - name: Run tests (stubbed)
+        continue-on-error: true
+        run: |
+          echo "Nova stub mode: provide CLOUDSMITH_ENTITLEMENT to enable real runs."
+          set +e
+          pytest -v || true
+          set -e
+
+      - name: Upload artifacts (stub)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-ci-stub
+          path: |
+            test-results.json
+          if-no-files-found: ignore
+YAML
+    else
     cat > .github/workflows/nova.yml <<'YAML'
 name: Nova Demo CI
 
@@ -463,6 +499,7 @@ MD
 MD
 )"
 YAML
+    fi
 
     # Ensure setup-python finds a dependency manifest
     echo "pytest" > requirements.txt
@@ -691,25 +728,34 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
                 info "Non-interactive session detected. Use --open-browser or --no-browser to control this."
             fi
         fi
-        # Never auto-open a new browser/terminal here; only print the URL
         info "PR URL: $PR_URL"
-        info "Waiting for CI to fail and Nova to auto-fix..."
-        
-        # Monitor for Nova's fix
-        echo
-        info "Monitoring for Nova's automatic fix..."
-        ATTEMPTS=0; MAX_ATTEMPTS=120
-        while [ $ATTEMPTS -lt $MAX_ATTEMPTS ]; do
-            # Check if Nova has pushed a fix (stay in this shell; ignore gh errors)
-            COMMITS=$(gh pr view "$PR_URL" --json commits --jq '.commits | length' 2>/dev/null || echo 0)
-            if [ "${COMMITS:-0}" -gt 1 ]; then
-                ok "Nova has pushed a fix! Check the PR for details."
-                break
+        if [ "$NO_BROWSER" = false ]; then
+            if command -v open >/dev/null 2>&1; then
+                open "$PR_URL" >/dev/null 2>&1 || warn "Unable to auto-open via open"
+            elif command -v xdg-open >/dev/null 2>&1; then
+                xdg-open "$PR_URL" >/dev/null 2>&1 || warn "Unable to auto-open via xdg-open"
+            else
+                warn "No browser opener found (tried open/xdg-open)."
             fi
-            ATTEMPTS=$((ATTEMPTS+1))
-            sleep 5
-            printf "."
-        done
+        fi
+        if [ "${NOVA_STUB_MODE:-false}" = true ]; then
+            info "Stub workflow created. Provide CLOUDSMITH_ENTITLEMENT and rerun to see Nova auto-fix."
+        else
+            info "Waiting for CI to fail and Nova to auto-fix..."
+            echo
+            info "Monitoring for Nova's automatic fix..."
+            ATTEMPTS=0; MAX_ATTEMPTS=120
+            while [ $ATTEMPTS -lt $MAX_ATTEMPTS ]; do
+                COMMITS=$(gh pr view "$PR_URL" --json commits --jq '.commits | length' 2>/dev/null || echo 0)
+                if [ "${COMMITS:-0}" -gt 1 ]; then
+                    ok "Nova has pushed a fix! Check the PR for details."
+                    break
+                fi
+                ATTEMPTS=$((ATTEMPTS+1))
+                sleep 5
+                printf "."
+            done
+        fi
     else
         err "Failed to create PR"
         echo "gh pr create output:"
