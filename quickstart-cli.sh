@@ -215,8 +215,7 @@ ensure_branch_remote_ready() {
         if [ -e /dev/tty ]; then
           printf "%s" "Enter OWNER/REPO: " > /dev/tty 2>/dev/null || true
           IFS= read -r slug < /dev/tty || slug=""
-          printf "
-" > /dev/tty 2>/dev/null || true
+          printf "\n" > /dev/tty 2>/dev/null || true
         else
           read -r -p "Enter OWNER/REPO: " slug || slug=""
         fi
@@ -278,12 +277,22 @@ push_branches_and_open_pr() {
     return 1
   fi
 
+  echo "✓ Repository pushed (main, $BRANCH_NAME)"
+
   if [ -n "${OPENAI_API_KEY:-}" ]; then
-    printf '%s' "$OPENAI_API_KEY" | gh secret set OPENAI_API_KEY --repo "$REPO_FULL_NAME" >/dev/null 2>&1 || warn "Could not set OPENAI_API_KEY secret automatically."
+    if printf '%s' "$OPENAI_API_KEY" | gh secret set OPENAI_API_KEY --repo "$REPO_FULL_NAME" >/dev/null 2>&1; then
+      echo "✓ Repo secret OPENAI_API_KEY configured"
+    else
+      warn "Could not set OPENAI_API_KEY secret automatically."
+    fi
   fi
   local entitlement="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-}}"
   if [ -n "$entitlement" ]; then
-    printf '%s' "$entitlement" | gh secret set CLOUDSMITH_ENTITLEMENT --repo "$REPO_FULL_NAME" >/dev/null 2>&1 || warn "Could not set CLOUDSMITH_ENTITLEMENT secret automatically."
+    if printf '%s' "$entitlement" | gh secret set CLOUDSMITH_ENTITLEMENT --repo "$REPO_FULL_NAME" >/dev/null 2>&1; then
+      echo "✓ Repo secret CLOUDSMITH_ENTITLEMENT configured"
+    else
+      warn "Could not set CLOUDSMITH_ENTITLEMENT secret automatically."
+    fi
   fi
 
   PR_URL=$(gh pr view --repo "$REPO_FULL_NAME" --head "${OWNER}:${BRANCH_NAME}" --json url --jq .url 2>/dev/null || true)
@@ -1854,22 +1863,24 @@ YAML
     git commit -m "Initial commit: failing calculator with Nova CI workflow"
     echo "✓ GitHub Actions workflow created"
 
+    if [ -z "${BRANCH_NAME:-}" ]; then
+        local current_branch
+        current_branch=$(git rev-parse --abbrev-ref HEAD)
+        if [[ "$current_branch" = "HEAD" ]]; then
+            BRANCH_NAME="demo/nova-fix-$(date +%s)"
+            git switch -c "$BRANCH_NAME"
+        elif [[ "$current_branch" =~ ^(main|master)$ ]]; then
+            BRANCH_NAME="demo/nova-fix-$(date +%s)"
+            git switch -c "$BRANCH_NAME"
+        else
+            BRANCH_NAME="$current_branch"
+        fi
+    fi
+
     step 6 $TOTAL "🔎" "Run first CI (expected to fail)"
 
     case "$DEMO_MODE" in
-        "new_repo")
-            # Push to new repository
-            git push -u origin main
-            echo "Setting OpenAI API key as GitHub secret..."
-            echo "$OPENAI_API_KEY" | gh secret set OPENAI_API_KEY --repo="${GITHUB_USER}/${REPO_NAME}"
-            if [ -n "${CLOUDSMITH_ENTITLEMENT:-}" ]; then
-                echo "Setting Cloudsmith entitlement as GitHub secret..."
-                echo "$CLOUDSMITH_ENTITLEMENT" | gh secret set CLOUDSMITH_ENTITLEMENT --repo="${GITHUB_USER}/${REPO_NAME}"
-            fi
-            echo "✓ Repository pushed, CI will run shortly"
-            echo "✓ Secrets configured (OpenAI API key${CLOUDSMITH_ENTITLEMENT:+, Cloudsmith entitlement})"
-            ;;
-        "branch_only")
+        "new_repo"|"branch_only")
             if ! push_branches_and_open_pr; then
                 echo "GitHub demo prerequisites not satisfied; switching to local simulation."
                 DEMO_MODE="local_only"
@@ -2618,7 +2629,7 @@ main() {
                             missing_repo_scope|missing_workflow_scope)
                                 echo "GitHub token lacks required scopes. Run: gh auth refresh -h github.com -s repo,workflow" ;;
                             missing_remote)
-                                echo "No 'origin' remote detected. Add one (git remote add origin https://github.com/OWNER/REPO.git) or re-run with --use-existing=OWNER/REPO." ;;
+                                echo "No 'origin' remote detected. Add one (git remote add origin https://github.com/OWNER/REPO.git), run scripts/gh-wireup.sh, or re-run with --use-existing=OWNER/REPO." ;;
                             *)
                                 echo "GitHub prerequisites missing. See logs for details." ;;
                         esac
