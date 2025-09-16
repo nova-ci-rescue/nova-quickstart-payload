@@ -16,7 +16,7 @@ set -euo pipefail
 #   DEFAULT_OPENAI_API_KEY="sk-REPLACE_ME"
 #   DEFAULT_CLOUDSMITH_ENTITLEMENT="entitlement-REPLACE_ME"
 DEFAULT_OPENAI_API_KEY="REPLACE_WITH_OPENAI_API_KEY"
-DEFAULT_CLOUDSMITH_ENTITLEMENT="REPLACE_WITH_CLOUDSMITH_ENTITLEMENT"
+DEFAULT_CLOUDSMITH_ENTITLEMENT="uvm95DprtlQod6Cy"
 
 # If env is not already set and placeholders were replaced, export and use them
 if [ -z "${OPENAI_API_KEY:-}" ] && [ "$DEFAULT_OPENAI_API_KEY" != "REPLACE_WITH_OPENAI_API_KEY" ]; then
@@ -123,12 +123,81 @@ USE_EXISTING_REPO=""
 GITHUB_TOKEN_SCOPES=""
 GITHUB_IDENTITY=""
 GITHUB_PREREQ_REASON=""
-CAN_CREATE_REPOS="unknown"
 NOVA_WATCH_TIMEOUT="${NOVA_WATCH_TIMEOUT:-300}"
 
 have_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
+
+# --- Cross-platform URL opener -----------------------------------------------
+open_url() {
+  local url="$1"
+  if command -v gh >/dev/null 2>&1; then
+    gh browse "$url" >/dev/null 2>&1 && return 0
+  fi
+  command -v open     >/dev/null 2>&1 && { ( open "$url" >/dev/null 2>&1 ) & return 0; }
+  command -v xdg-open >/dev/null 2>&1 && { ( xdg-open "$url" >/dev/null 2>&1 ) & return 0; }
+  command -v wslview  >/dev/null 2>&1 && { ( wslview "$url" >/dev/null 2>&1 ) & return 0; }
+  case "$OSTYPE" in
+    msys*|cygwin*) ( cmd.exe /C start "" "$url" >/dev/null 2>&1 ) & ;;
+  esac
+  echo "Open this URL in your browser: $url"
+}
+
+NOVA_BROWSER_MODE="prompt"
+NO_BROWSER=false
+NO_BROWSER_RAW="${NO_BROWSER:-}"
+case "$NO_BROWSER_RAW" in
+  1|true|TRUE|yes|YES|on|ON)
+    NO_BROWSER=true
+    NOVA_BROWSER_MODE="skip"
+    ;;
+  0|false|FALSE|no|NO|off|OFF)
+    NO_BROWSER=false
+    ;;
+esac
+
+NOVA_OPEN_BROWSER_RAW="${NOVA_OPEN_BROWSER:-}"
+case "$NOVA_OPEN_BROWSER_RAW" in
+  1|true|TRUE|yes|YES|on|ON)
+    NO_BROWSER=false
+    NOVA_BROWSER_MODE="open"
+    ;;
+  0|false|FALSE|no|NO|off|OFF)
+    NO_BROWSER=true
+    NOVA_BROWSER_MODE="skip"
+    ;;
+esac
+
+maybe_open_url() {
+  local url="$1"
+  case "$NOVA_BROWSER_MODE" in
+    open)
+      open_url "$url"
+      ;;
+    skip)
+      ;;
+    *)
+      if [ -t 0 ]; then
+        if confirm "Open PR in your browser now?"; then
+          open_url "$url"
+        else
+          NOVA_BROWSER_MODE="skip"
+        fi
+      else
+        note "Pass --open-browser (or set NOVA_OPEN_BROWSER=1) to auto-open PR links."
+        NOVA_BROWSER_MODE="skip"
+      fi
+      ;;
+  esac
+}
+
+NOVA_STRICT_GH="${NOVA_STRICT_GH:-1}"
+case "$NOVA_STRICT_GH" in
+  1|true|TRUE|yes|YES|on|ON) NOVA_STRICT_GH=1 ;;
+  0|false|FALSE|no|NO|off|OFF) NOVA_STRICT_GH=0 ;;
+  *) NOVA_STRICT_GH=1 ;;
+esac
 
 # --- GitHub auth + scope helpers (robust) ---
 
@@ -190,7 +259,7 @@ ensure_branch_remote_ready() {
     if [ -z "${USE_EXISTING_REPO:-}" ]; then
       local default_owner="${NOVA_DEFAULT_GITHUB_OWNER:-${OWNER:-${GITHUB_IDENTITY:-}}}"
       local temp_repo="nova-demo-$(date +%s)"
-      if [ "${CAN_CREATE_REPOS:-unknown}" = "true" ] && [ -n "$default_owner" ]; then
+      if [ -n "$default_owner" ]; then
         if confirm "Create GitHub repo ${default_owner}/${temp_repo} now?"; then
           if gh repo create "${default_owner}/${temp_repo}" --public --description "Nova CI-Rescue Demo: Automatic test fixing" --disable-issues --disable-wiki --clone=false 2>/tmp/gh_create_error_branch; then
             git remote add origin "https://github.com/${default_owner}/${temp_repo}.git"
@@ -204,8 +273,6 @@ ensure_branch_remote_ready() {
             [ -f /tmp/gh_create_error_branch ] && sed -e 's/^/  /' /tmp/gh_create_error_branch
           fi
         fi
-      elif [ "${CAN_CREATE_REPOS:-unknown}" != "true" ] && [ -n "$default_owner" ]; then
-        note "Skipping auto-create (insufficient permissions)."
       fi
     fi
 
@@ -280,7 +347,7 @@ push_branches_and_open_pr() {
   echo "✓ Repository pushed (main, $BRANCH_NAME)"
 
   if [ -n "${OPENAI_API_KEY:-}" ]; then
-    if printf '%s' "$OPENAI_API_KEY" | gh secret set OPENAI_API_KEY --repo "$REPO_FULL_NAME" >/dev/null 2>&1; then
+    if gh secret set OPENAI_API_KEY --repo "$REPO_FULL_NAME" --body "$OPENAI_API_KEY" >/dev/null 2>&1; then
       echo "✓ Repo secret OPENAI_API_KEY configured"
     else
       warn "Could not set OPENAI_API_KEY secret automatically."
@@ -288,7 +355,7 @@ push_branches_and_open_pr() {
   fi
   local entitlement="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-}}"
   if [ -n "$entitlement" ]; then
-    if printf '%s' "$entitlement" | gh secret set CLOUDSMITH_ENTITLEMENT --repo "$REPO_FULL_NAME" >/dev/null 2>&1; then
+    if gh secret set CLOUDSMITH_ENTITLEMENT --repo "$REPO_FULL_NAME" --body "$entitlement" >/dev/null 2>&1; then
       echo "✓ Repo secret CLOUDSMITH_ENTITLEMENT configured"
     else
       warn "Could not set CLOUDSMITH_ENTITLEMENT secret automatically."
@@ -304,6 +371,7 @@ push_branches_and_open_pr() {
 
   if [ -n "$PR_URL" ]; then
     echo "✓ Pull request ready: $PR_URL"
+    maybe_open_url "$PR_URL"
   else
     warn "Could not create or view PR automatically."
   fi
@@ -1444,11 +1512,11 @@ run_local_demo() {
     export NOVA_DEFAULT_LLM_MODEL="gpt-5-mini"
     export NOVA_DEFAULT_REASONING_EFFORT="high"
     
-    if [ -e /dev/tty ]; then
-      NOVA_SKIP_PR=1 NOVA_SAFETY_MAX_LINES_PER_FILE=200 bash "$demo_script" "$@" </dev/tty >/dev/tty 2>&1
-    else
-      NOVA_SKIP_PR=1 NOVA_SAFETY_MAX_LINES_PER_FILE=200 bash "$demo_script" "$@"
-    fi
+    # if [ -e /dev/tty ]; then
+    #   NOVA_SKIP_PR=1 NOVA_SAFETY_MAX_LINES_PER_FILE=40 bash "$demo_script" "$@" </dev/tty >/dev/tty 2>&1
+    # else
+      NOVA_SKIP_PR=1 NOVA_SAFETY_MAX_LINES_PER_FILE=40 bash "$demo_script" "$@"
+    # fi
     local _demo_ec=$?
     if [ $_demo_ec -ne 0 ]; then
       echo "Local demo exited with code $_demo_ec" >&2
@@ -1480,6 +1548,14 @@ run_github_demo() {
                 ;;
             --yes|-y)
                 ASSUME_YES=1
+                ;;
+            --open-browser)
+                NO_BROWSER=false
+                NOVA_BROWSER_MODE="open"
+                ;;
+            --no-browser)
+                NO_BROWSER=true
+                NOVA_BROWSER_MODE="skip"
                 ;;
             *)
                 passthrough_args+=("$1")
@@ -1520,36 +1596,12 @@ run_github_demo() {
     # Show the viewer (helps catch mismatches early)
     VIEWER=""
     VIEWER=$(gh api graphql -f query='query{viewer{login}}' --jq .data.viewer.login 2>/dev/null || true)
+    if [ -z "$VIEWER" ]; then
+        VIEWER=$(gh api /user --jq .login 2>/dev/null || echo "")
+    fi
     if [ -n "$VIEWER" ]; then
         note "GitHub viewer: $VIEWER"
     fi
-
-    echo "Checking GitHub permissions..."
-    CAN_CREATE_REPOS="unknown"
-    local can_create_output=""
-    local perm_status=0
-    set +e
-    can_create_output=$(gh api graphql \
-        -f query='query { viewerCanCreateRepositories }' \
-        --jq '.data.viewerCanCreateRepositories' 2>/dev/null)
-    perm_status=$?
-    set -e
-
-    if [ $perm_status -eq 0 ] && [ -n "$can_create_output" ] && [ "$can_create_output" != "null" ]; then
-        if [ "$can_create_output" = "true" ]; then
-            CAN_CREATE_REPOS="true"
-            ok "GitHub account can create repositories"
-        else
-            CAN_CREATE_REPOS="false"
-            warn "Current GitHub account cannot create repositories"
-        fi
-    else
-        CAN_CREATE_REPOS="unknown"
-        note "Skipping repository creation check (GitHub API response unavailable)"
-        echo "If repository creation fails, try: gh auth refresh -h github.com -s repo -s workflow"
-    fi
-
-    echo
 
     if [ -z "${OPENAI_API_KEY:-}" ]; then
         echo -e "${RED}✗ OpenAI API key not found${NC}"
@@ -1578,10 +1630,34 @@ run_github_demo() {
 
     python3 -m pip install --upgrade pip >/dev/null 2>&1
 
-    if [ -n "${CLOUDSMITH_ENTITLEMENT}" ]; then
-        CLOUDSMITH_URL="https://dl.cloudsmith.io/${CLOUDSMITH_ENTITLEMENT}/nova/nova-ci-rescue/python/simple/"
-        echo "Trying Cloudsmith installation..."
+    echo "Installing nova-ci-rescue from PyPI..."
+    set +e
+    python3 -m pip install -U --no-cache-dir --force-reinstall \
+        "${INSTALL_ARGS[@]}" \
+        --quiet >/dev/null 2>&1
+    INSTALL_STATUS=$?
+    set -e
 
+    if [ ${INSTALL_STATUS} -eq 0 ]; then
+        INSTALL_SUCCESS=1
+        echo "✓ Installed from PyPI"
+    else
+        echo "⚠️  PyPI install failed; trying underscore variant..."
+        set +e
+        python3 -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue \
+            --quiet >/dev/null 2>&1
+        INSTALL_STATUS=$?
+        set -e
+        if [ ${INSTALL_STATUS} -eq 0 ]; then
+            INSTALL_SUCCESS=1
+            echo "✓ Installed underscore variant from PyPI"
+        fi
+    fi
+
+    local cloudsmith_source="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-}}"
+    if [ ${INSTALL_SUCCESS} -ne 1 ] && [ -n "$cloudsmith_source" ]; then
+        CLOUDSMITH_URL="https://dl.cloudsmith.io/${cloudsmith_source}/nova/nova-ci-rescue/python/simple/"
+        echo "Falling back to Cloudsmith feed..."
         set +e
         python3 -m pip install -U --no-cache-dir --force-reinstall \
             "${INSTALL_ARGS[@]}" \
@@ -1590,51 +1666,28 @@ run_github_demo() {
             --quiet >/dev/null 2>&1
         INSTALL_STATUS=$?
         set -e
-
         if [ ${INSTALL_STATUS} -eq 0 ]; then
             INSTALL_SUCCESS=1
             echo "✓ Installed from Cloudsmith"
         else
-            echo "⚠️  Cloudsmith install failed; falling back to PyPI."
-        fi
-    fi
-
-    if [ ${INSTALL_SUCCESS} -ne 1 ]; then
-        echo "Trying PyPI installation..."
-        set +e
-        python3 -m pip install -U --no-cache-dir --force-reinstall \
-            "${INSTALL_ARGS[@]}" \
-            --quiet >/dev/null 2>&1
-        INSTALL_STATUS=$?
-        set -e
-
-        if [ ${INSTALL_STATUS} -eq 0 ]; then
-            INSTALL_SUCCESS=1
-            echo "✓ Installed from PyPI"
-        else
-            echo "⚠️  PyPI install failed; trying underscore variant..."
-
-            # Try underscore variant as fallback
+            echo "⚠️  Cloudsmith install failed; trying underscore variant..."
             set +e
             python3 -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue \
+                --index-url "$CLOUDSMITH_URL" \
+                --extra-index-url "https://pypi.org/simple" \
                 --quiet >/dev/null 2>&1
             INSTALL_STATUS=$?
             set -e
-
             if [ ${INSTALL_STATUS} -eq 0 ]; then
                 INSTALL_SUCCESS=1
-                echo "✓ Installed underscore variant from PyPI"
+                echo "✓ Installed underscore variant from Cloudsmith"
             fi
         fi
     fi
 
     if [ ${INSTALL_SUCCESS} -ne 1 ]; then
-        echo -e "${RED}✗ Unable to install nova-ci-rescue from any source${NC}"
-        echo "Possible solutions:"
-        echo "1. Check your internet connection"
-        echo "2. Verify your Cloudsmith entitlement token is valid"
-        echo "3. Try setting CLOUDSMITH_TOKEN environment variable"
-        echo "4. Contact support at sebastian@joinnova.com"
+        echo -e "${RED}✗ Unable to install nova-ci-rescue${NC}"
+        echo "Check your internet connection or provide CLOUDSMITH_ENTITLEMENT for the private feed."
         return 1
     fi
 
@@ -1646,6 +1699,7 @@ run_github_demo() {
         echo -e "${RED}✗ Installation verification failed${NC}"
         return 1
     fi
+
 
     step 4 $TOTAL "🧪" "Generate demo repo (failing tests)"
 
@@ -1680,7 +1734,13 @@ EOF
     git config user.name "Nova Demo"
 
     # Smart repository creation with fallbacks
-    OWNER="${NOVA_GH_OWNER:-$VIEWER}"
+    OWNER="${NOVA_GH_OWNER:-${NOVA_DEFAULT_GITHUB_OWNER:-${VIEWER:-${GITHUB_IDENTITY:-}}}}"
+    if [ -z "$OWNER" ] && [ -t 0 ]; then
+        printf "Enter GitHub owner/org for the demo repo (default: %s): " "${GITHUB_IDENTITY:-}" > /dev/tty 2>/dev/null || true
+        IFS= read -r OWNER < /dev/tty || OWNER=""
+        OWNER="${OWNER:-${GITHUB_IDENTITY:-}}"
+        printf "\n" > /dev/tty 2>/dev/null || true
+    fi
     REPO_NAME="nova-demo-$(date +%s)"
     DEMO_MODE="new_repo"
 
@@ -1697,8 +1757,25 @@ EOF
     fi
 
     create_new_repo() {
+        if [ -z "$OWNER" ]; then
+            echo -e "${YELLOW}⚠️  Unable to determine GitHub owner.${NC}"
+            if [ -t 0 ]; then
+                printf "Enter GitHub owner/org to create the repo: " > /dev/tty 2>/dev/null || true
+                IFS= read -r OWNER < /dev/tty || OWNER=""
+                printf "\n" > /dev/tty 2>/dev/null || true
+                OWNER="${OWNER// /}"
+            fi
+            if [ -z "$OWNER" ]; then
+                echo -e "${RED}✗ Owner is required to create the demo repository${NC}"
+                return 1
+            fi
+        fi
         echo "Creating GitHub repository: ${OWNER}/${REPO_NAME}"
-        if gh repo create "${OWNER}/${REPO_NAME}" --public --description "Nova CI-Rescue Demo: Automatic test fixing" --clone=false 2>/tmp/gh_create_error; then
+        local vis="--private"
+        if [ "${NOVA_PUBLIC:-}" = "1" ]; then
+            vis="--public"
+        fi
+        if gh repo create "${OWNER}/${REPO_NAME}" $vis --description "Nova CI-Rescue Demo: Automatic test fixing" --clone=false 2>/tmp/gh_create_error; then
             git remote add origin "https://github.com/${OWNER}/${REPO_NAME}.git"
             REPO_FULL_NAME="${OWNER}/${REPO_NAME}"
             echo "✓ Created new repository: ${OWNER}/${REPO_NAME}"
@@ -1715,6 +1792,15 @@ EOF
                     echo -e "${CYAN}💡 Tip: If your org enforces SSO, run:${NC}"
                     echo -e "   ${DIM}gh auth refresh -h github.com -s repo -s workflow -s read:org${NC}"
                     echo -e "   ${DIM}then re-run this demo.${NC}"
+                fi
+                if printf '%s' "$(cat /tmp/gh_create_error)" | grep -qiE 'CreateRepository|policy|visibility|public'; then
+                    echo "Retrying as private…"
+                    if gh repo create "${OWNER}/${REPO_NAME}" --private --description "Nova CI-Rescue Demo: Automatic test fixing" --clone=false 2>/tmp/gh_create_error_private; then
+                        git remote add origin "https://github.com/${OWNER}/${REPO_NAME}.git"
+                        REPO_FULL_NAME="${OWNER}/${REPO_NAME}"
+                        echo "✓ Created new private repository: ${OWNER}/${REPO_NAME}"
+                        return 0
+                    fi
                 fi
             fi
             return 1
@@ -1752,19 +1838,19 @@ EOF
     }
 
     if [ -z "$USE_EXISTING_REPO" ]; then
-        # Try creation strategies in order
-        if [ "$CAN_CREATE_REPOS" = "true" ] && [ -n "$OWNER" ]; then
-            if create_new_repo; then
-                echo "✓ Repository creation successful"
-            elif use_branch_only_mode; then
+        if create_new_repo; then
+            echo "✓ Repository creation successful"
+        else
+            if [ "$NOVA_STRICT_GH" -eq 1 ]; then
+                warn "GitHub demo requires repository creation."
+                warn "Set NOVA_STRICT_GH=0 to allow local fallback modes."
+                return 1
+            fi
+            if use_branch_only_mode; then
                 echo "✓ Fallback to branch-only mode successful"
             else
                 use_local_only_mode
             fi
-        elif use_branch_only_mode; then
-            echo "✓ Using branch-only mode (no repo creation permissions)"
-        else
-            use_local_only_mode
         fi
     else
         echo "Skipping repository creation; using existing remote."
@@ -1979,16 +2065,6 @@ YAML
     echo
     echo -e "${BOLD}Demo Repository:${NC} $REPO_URL"
     echo -e "${BOLD}Actions:${NC} $REPO_URL/actions"
-
-    # Offer to open in browser
-    if command -v open >/dev/null 2>&1 && [ -z "${NO_BROWSER:-}" ]; then
-        echo
-        read -p "Open repository in browser? [Y/n] " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Nn]$ ]]; then
-            open "$REPO_URL"
-        fi
-    fi
 
     echo
     echo -e "${GREEN}✓ GitHub Actions demo complete!${NC}"
@@ -2533,11 +2609,25 @@ main() {
         echo -e "${GREEN}✓${NC} OpenAI API key loaded"
     fi
 
-    # Use provided entitlement key
-    export CLOUDSMITH_ENTITLEMENT="uvm95DprtlQod6Cy"
-    export CLOUDSMITH_TOKEN="$CLOUDSMITH_ENTITLEMENT"
-    export OPENAI_ENTITLEMENT_TOKEN="$CLOUDSMITH_ENTITLEMENT"
-    echo -e "${GREEN}✓${NC} Cloudsmith entitlement provided"
+    # Gather Cloudsmith entitlement (prompt if missing)
+    local cs_source="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-${OPENAI_ENTITLEMENT_TOKEN:-}}}"
+    if [ -z "$cs_source" ] && [ -t 0 ]; then
+        echo -e "${NOVA_ORANGE}${BOLD}Optional Cloudsmith entitlement${NC}"
+        echo -e "${DIM}Add it if you want to use the private Nova feed; PyPI works fine for most demos.${NC}"
+        local token
+        token="$(ask_entitlement || true)"
+        if [ -n "$token" ]; then
+            cs_source="$token"
+        fi
+    fi
+    if [ -n "$cs_source" ]; then
+        export CLOUDSMITH_ENTITLEMENT="$cs_source"
+        export CLOUDSMITH_TOKEN="$cs_source"
+        export OPENAI_ENTITLEMENT_TOKEN="$cs_source"
+        echo -e "${GREEN}✓${NC} Cloudsmith entitlement configured"
+    else
+        echo -e "${YELLOW}⚠${NC} No Cloudsmith entitlement provided; using PyPI feed."
+    fi
 
     echo -e "${DIM}GitHub Actions demo requires: gh auth login -w -s \"repo,workflow\" (scopes managed by gh).${NC}"
 
@@ -2568,7 +2658,7 @@ main() {
     load_nova_env
     
     # Set reasonable demo caps (inherit if already set)
-    export NOVA_DEMO_MODE_MAX_LINES="${NOVA_DEMO_MODE_MAX_LINES:-200}"
+    export NOVA_DEMO_MODE_MAX_LINES="${NOVA_DEMO_MODE_MAX_LINES:-40}"
     export NOVA_DEMO_MODE_MAX_TOKENS="${NOVA_DEMO_MODE_MAX_TOKENS:-10000}"
     # Default reasoning effort
     export NOVA_DEFAULT_REASONING_EFFORT="${NOVA_DEFAULT_REASONING_EFFORT:-high}"
@@ -2577,7 +2667,7 @@ main() {
     echo
     echo -e "${BOLD}Configuration:${NC}"
     echo -e "  ${DIM}Model:${NC} OpenAI ${NOVA_DEFAULT_LLM_MODEL:-gpt-5-mini} • reasoning: ${NOVA_DEFAULT_REASONING_EFFORT:-high}"
-    echo -e "  ${DIM}Safety:${NC} max_iters=${NOVA_MAX_ITERS:-3}, patch_files≤5, patch_lines≤200"
+    echo -e "  ${DIM}Safety:${NC} max_iters=${NOVA_MAX_ITERS:-3}, patch_files≤5, patch_lines≤40"
     echo
     
     echo

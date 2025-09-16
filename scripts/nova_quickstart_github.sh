@@ -4,8 +4,7 @@
 
 set -Eeuo pipefail
 
-# Mirror output to /dev/tty when stdout is captured so users still
-# see progress in real time.
+# Mirror output to the user's terminal when stdout is captured
 if [ ! -t 1 ] && [ -e /dev/tty ] && [ -w /dev/tty ]; then
     exec > >(tee /dev/tty)
     exec 2> >(tee /dev/tty >&2)
@@ -17,23 +16,28 @@ fi
 ########################################
 # Args & Defaults
 ########################################
+NO_BROWSER_RAW="${NO_BROWSER:-}"
+NOVA_OPEN_BROWSER_RAW="${NOVA_OPEN_BROWSER:-}"
 VERBOSE=false
 FORCE_YES=false
-NO_BROWSER=true
+NO_BROWSER=false
 BROWSER_FLAG_SET=false
+NOVA_BROWSER_MODE="prompt"
 REPO_NAME=""
 ORG_OR_USER=""
-PUBLIC=true
+PUBLIC=false
+WORKFLOW_OVERRIDE=""
 
 for arg in "$@"; do
     case $arg in
         -y|--yes) FORCE_YES=true; shift ;;
         -v|--verbose) VERBOSE=true; shift ;;
-        --no-browser) NO_BROWSER=true; BROWSER_FLAG_SET=true; shift ;;
-        --open-browser) NO_BROWSER=false; BROWSER_FLAG_SET=true; shift ;;
+        --no-browser) NO_BROWSER=true; NOVA_BROWSER_MODE="skip"; BROWSER_FLAG_SET=true; shift ;;
+        --open-browser) NO_BROWSER=false; NOVA_BROWSER_MODE="open"; BROWSER_FLAG_SET=true; shift ;;
         --public) PUBLIC=true; shift ;;
         --repo=*) REPO_NAME="${arg#*=}"; shift ;;
         --org=*) ORG_OR_USER="${arg#*=}"; shift ;;
+        --workflow=*) WORKFLOW_OVERRIDE="${arg#*=}"; shift ;;
         -h|--help)
             echo "Nova CI-Rescue GitHub Quickstart"
             echo ""
@@ -43,12 +47,13 @@ for arg in "$@"; do
             echo ""
             echo "Options:"
             echo "  --repo=<name>        Name for the demo repo (default: nova-quickstart-<ts>)"
-            echo "  --org=<org|user>     Owner (GitHub org or user). Default: your authenticated user"
+            echo "  --org=<org|user>     Owner (GitHub org or user). Default: your GH login"
             echo "  --public             Create as public repo (default: private)"
             echo "  -y, --yes            Non-interactive mode"
             echo "  -v, --verbose        Show detailed output"
             echo "  --no-browser         Do not open browser automatically"
             echo "  --open-browser       Open the PR in your browser automatically"
+            echo "  --workflow=<path>    Use a custom workflow YAML (copied to .github/workflows/nova.yml)"
             echo "  -h, --help           Show help"
             echo ""
             echo "Example:"
@@ -58,10 +63,54 @@ for arg in "$@"; do
     esac
 done
 
-# Reuse entitlement token provided via legacy env vars.
-if [ -z "${CLOUDSMITH_ENTITLEMENT:-}" ] && [ -n "${CLOUDSMITH_TOKEN:-}" ]; then
-    CLOUDSMITH_ENTITLEMENT="$CLOUDSMITH_TOKEN"
+if [ "$BROWSER_FLAG_SET" = false ]; then
+    case "$NO_BROWSER_RAW" in
+        1|true|TRUE|yes|YES|on|ON)
+            NO_BROWSER=true
+            NOVA_BROWSER_MODE="skip"
+            ;;
+        0|false|FALSE|no|NO|off|OFF)
+            NO_BROWSER=false
+            ;;
+    esac
+
+    case "$NOVA_OPEN_BROWSER_RAW" in
+        1|true|TRUE|yes|YES|on|ON)
+            NO_BROWSER=false
+            NOVA_BROWSER_MODE="open"
+            ;;
+        0|false|FALSE|no|NO|off|OFF)
+            NO_BROWSER=true
+            NOVA_BROWSER_MODE="skip"
+            ;;
+    esac
 fi
+
+maybe_open_url() {
+    local url="$1"
+    case "$NOVA_BROWSER_MODE" in
+        open)
+            open_url "$url"
+            ;;
+        skip)
+            ;;
+        *)
+            if [ -t 0 ]; then
+                printf "Open PR in your browser now? [Y/n] " > /dev/tty 2>/dev/null || true
+                IFS= read -r ans < /dev/tty || ans=""
+                if [[ -z "$ans" || "$ans" =~ ^[Yy]$ ]]; then
+                    open_url "$url"
+                else
+                    NOVA_BROWSER_MODE="skip"
+                fi
+                printf "\n" > /dev/tty 2>/dev/null || true
+            else
+                info "Set NOVA_OPEN_BROWSER=1 (or pass --open-browser) to auto-open PR links."
+                NOVA_BROWSER_MODE="skip"
+            fi
+            ;;
+    esac
+}
 
 ########################################
 # Terminal Intelligence & Visuals
@@ -77,6 +126,21 @@ setup_visuals() {
     BOLD=$'\033[1m'; DIM=$'\033[2m'; UNDERLINE=$'\033[4m'; NC=$'\033[0m'
     RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; BLUE=$'\033[0;34m'; CYAN=$'\033[0;36m'; PURPLE=$'\033[0;35m'
     if [ "$CAN_UTF8" = true ]; then CHECK="✓"; CROSS="✗"; SPARKLE="✨"; ROCKET="🚀"; PACKAGE="📦"; BRAIN="🧠"; PR="🔀"; KEY="🔑"; else CHECK="[OK]"; CROSS="[X]"; SPARKLE="*"; ROCKET=">"; PACKAGE="[]"; BRAIN="AI"; PR="PR"; KEY="KEY"; fi
+}
+
+# --- Cross-platform URL opener -----------------------------------------------
+open_url() {
+    local url="$1"
+    if command -v gh >/dev/null 2>&1; then
+        gh browse "$url" >/dev/null 2>&1 && return 0
+    fi
+    command -v open     >/dev/null 2>&1 && { ( open "$url" >/dev/null 2>&1 ) & return 0; }
+    command -v xdg-open >/dev/null 2>&1 && { ( xdg-open "$url" >/dev/null 2>&1 ) & return 0; }
+    command -v wslview  >/dev/null 2>&1 && { ( wslview "$url" >/dev/null 2>&1 ) & return 0; }
+    case "$OSTYPE" in
+        msys*|cygwin*) ( cmd.exe /C start "" "$url" >/dev/null 2>&1 ) & ;;
+    esac
+    echo "Open this URL in your browser: $url"
 }
 
 hr() {
@@ -135,48 +199,37 @@ main() {
         exit 1
     fi
 
-    local viewer_info viewer_status viewer_login viewer_can_create
-    set +e
-    viewer_info=$(gh api graphql \
-        -f query='query { viewer { login } viewerCanCreateRepositories }' \
-        --template '{{.data.viewer.login}} {{.data.viewerCanCreateRepositories}}' 2>&1)
-    viewer_status=$?
-    set -e
-
-    if [ $viewer_status -ne 0 ]; then
-        err "GitHub CLI authenticated but cannot verify repository permissions."
-        echo "$viewer_info"
-        echo "Fix: re-run 'gh auth login' (or 'gh auth refresh -s repo,workflow')."
-        return 1
-    fi
-
-    read -r VIEWER_LOGIN VIEWER_CAN_CREATE <<<"$viewer_info"
-    if [ -z "$VIEWER_LOGIN" ] || [ -z "$VIEWER_CAN_CREATE" ]; then
-        err "Unable to determine GitHub account capabilities. Please re-authenticate with 'gh auth login'."
-        return 1
-    fi
-
-    if [ "$VIEWER_CAN_CREATE" != "true" ]; then
-        err "Account '$VIEWER_LOGIN' cannot create repositories via the GitHub API."
-        echo "Grant the token 'repo' scope or authenticate as a user/org owner that can create repositories, then rerun the demo (or choose the Local demo instead)."
-        return 1
-    fi
-
     # Repo root and workflow templates
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    # Prefer vendored workflow under quickstart/.github/workflows (this file lives in quickstart/scripts)
-    if [ -f "$SCRIPT_DIR/../.github/workflows/nova.yml" ]; then
+    # Resolve workflow template (flag/env override > CWD > vendored templates > inline fallback)
+    CI_TEMPLATE=""
+    if [ -n "$WORKFLOW_OVERRIDE" ] && [ -f "$WORKFLOW_OVERRIDE" ]; then
+        CI_TEMPLATE="$WORKFLOW_OVERRIDE"
+    elif [ -n "${NOVA_WORKFLOW_PATH:-}" ] && [ -f "$NOVA_WORKFLOW_PATH" ]; then
+        CI_TEMPLATE="$NOVA_WORKFLOW_PATH"
+    elif [ -f "$(pwd)/.github/workflows/nova.yml" ]; then
+        CI_TEMPLATE="$(pwd)/.github/workflows/nova.yml"
+    elif [ -f "$(pwd)/.github/nova.yml" ]; then
+        CI_TEMPLATE="$(pwd)/.github/nova.yml"
+    elif [ -f "$(pwd)/nova.yml" ]; then
+        CI_TEMPLATE="$(pwd)/nova.yml"
+    elif [ -f "$SCRIPT_DIR/../.github/workflows/nova.yml" ]; then
         CI_TEMPLATE="$SCRIPT_DIR/../.github/workflows/nova.yml"
     elif [ -f "$SCRIPT_DIR/../.github/workflows/nova-ci-rescue.yml" ]; then
         CI_TEMPLATE="$SCRIPT_DIR/../.github/workflows/nova-ci-rescue.yml"
-    else
-        err "Template missing: expected quickstart/.github/workflows/nova.yml (or nova-ci-rescue.yml)"
-        exit 1
     fi
 
-    # Determine owner - default to the authenticated user unless overridden
+    # Determine owner - default to authenticated user unless overridden
     if [ -z "$ORG_OR_USER" ]; then
-        ORG_OR_USER="${NOVA_DEFAULT_GITHUB_OWNER:-$VIEWER_LOGIN}"
+        default_owner="${NOVA_DEFAULT_GITHUB_OWNER:-}"
+        if [ -z "$default_owner" ]; then
+            default_owner="$(gh api /user --jq .login 2>/dev/null || true)"
+        fi
+        ORG_OR_USER="$default_owner"
+    fi
+    if [ -z "$ORG_OR_USER" ]; then
+        err "Unable to determine GitHub owner. Use --org <owner> or set NOVA_DEFAULT_GITHUB_OWNER."
+        exit 1
     fi
 
     # Repo name
@@ -194,6 +247,31 @@ main() {
         export OPENAI_API_KEY
     fi
 
+    # Gather Cloudsmith entitlement (optional)
+    local cloudsmith_source="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-${OPENAI_ENTITLEMENT_TOKEN:-${NOVA_CLOUDSMITH_TOKEN:-}}}}"
+    if [ -z "$cloudsmith_source" ] && [ -f "$HOME/.nova.env" ]; then
+        # shellcheck disable=SC1090
+        set -a; . "$HOME/.nova.env" 2>/dev/null || true; set +a
+        cloudsmith_source="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-${OPENAI_ENTITLEMENT_TOKEN:-${NOVA_CLOUDSMITH_TOKEN:-}}}}"
+    fi
+    if [ -z "$cloudsmith_source" ]; then
+        if [ -t 0 ]; then
+            printf "Enter Cloudsmith entitlement token (press ENTER to skip): "
+            read -rs cloudsmith_source
+            echo
+        fi
+    fi
+    if [ -n "$cloudsmith_source" ]; then
+        export CLOUDSMITH_ENTITLEMENT="$cloudsmith_source"
+        export CLOUDSMITH_TOKEN="$cloudsmith_source"
+        export OPENAI_ENTITLEMENT_TOKEN="$cloudsmith_source"
+        info "Cloudsmith token set: $(printf "%s" "$cloudsmith_source" | sed -E 's/^(.{6}).*(.{4})$/\1…\2/')"
+        ENT="$cloudsmith_source"
+    else
+        note "No Cloudsmith entitlement provided; relying on PyPI only."
+        ENT=""
+    fi
+
     # Workspace
     step 1 7 "Create isolated workspace" "$PACKAGE"
     WORKDIR="/tmp/$REPO_NAME"; rm -rf "$WORKDIR" 2>/dev/null || true; mkdir -p "$WORKDIR"; cd "$WORKDIR"
@@ -203,26 +281,67 @@ main() {
     step 2 7 "Install Nova CI-Rescue" "$ROCKET"
     python3 -m venv .venv && source .venv/bin/activate
     python3 -m pip install --quiet --upgrade pip
-    # Prefer PyPI; fall back to Cloudsmith if entitlement is provided via env
-    INSTALL_OK=0
-    CLOUDSMITH_SOURCE="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-${OPENAI_ENTITLEMENT_TOKEN:-${NOVA_CLOUDSMITH_TOKEN:-}}}}"
+
+    INSTALL_PACKAGES=(nova-ci-rescue pytest requests openai)
+    INSTALL_SUCCESS=0
+
+    echo "Installing nova-ci-rescue from PyPI..."
     set +e
-    python3 -m pip install --quiet --no-cache-dir nova-ci-rescue 2>&1 | grep -v "Requirement already satisfied"
-    INSTALL_OK=$?
-    if [ $INSTALL_OK -ne 0 ] && [ -n "$CLOUDSMITH_SOURCE" ]; then
-        INDEX_URL="https://dl.cloudsmith.io/${CLOUDSMITH_SOURCE}/nova/nova-ci-rescue/python/simple/"
-        python3 -m pip install --quiet --no-cache-dir nova-ci-rescue \
-            --index-url "$INDEX_URL" \
-            --extra-index-url "https://pypi.org/simple" \
-            2>&1 | grep -v "Requirement already satisfied"
-        INSTALL_OK=$?
-    fi
+    python3 -m pip install -U --no-cache-dir --force-reinstall \
+        "${INSTALL_PACKAGES[@]}" \
+        --quiet >/dev/null 2>&1
+    INSTALL_STATUS=$?
     set -e
-    if [ $INSTALL_OK -ne 0 ]; then
-        echo
-        err "Nova install failed (PyPI and Cloudsmith)."
-        echo "  - If using Cloudsmith, verify CLOUDSMITH_ENTITLEMENT (or CLOUDSMITH_TOKEN) is valid."
-        echo "  - Otherwise try again later or contact support."
+
+    if [ ${INSTALL_STATUS} -eq 0 ]; then
+        INSTALL_SUCCESS=1
+        echo "✓ Installed from PyPI"
+    else
+        echo "⚠️  PyPI install failed; trying underscore variant..."
+        set +e
+        python3 -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue \
+            --quiet >/dev/null 2>&1
+        INSTALL_STATUS=$?
+        set -e
+        if [ ${INSTALL_STATUS} -eq 0 ]; then
+            INSTALL_SUCCESS=1
+            echo "✓ Installed underscore variant from PyPI"
+        fi
+    fi
+
+    if [ ${INSTALL_SUCCESS} -ne 1 ] && [ -n "${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-}}" ]; then
+        CLOUDSMITH_URL="https://dl.cloudsmith.io/${CLOUDSMITH_ENTITLEMENT}/nova/nova-ci-rescue/python/simple/"
+        echo "PyPI failed; trying Cloudsmith feed..."
+        set +e
+        python3 -m pip install -U --no-cache-dir --force-reinstall \
+            "${INSTALL_PACKAGES[@]}" \
+            --index-url "$CLOUDSMITH_URL" \
+            --extra-index-url "https://pypi.org/simple" \
+            --quiet >/dev/null 2>&1
+        INSTALL_STATUS=$?
+        set -e
+        if [ ${INSTALL_STATUS} -eq 0 ]; then
+            INSTALL_SUCCESS=1
+            echo "✓ Installed from Cloudsmith"
+        else
+            echo "⚠️  Cloudsmith install failed; trying underscore variant..."
+            set +e
+            python3 -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue \
+                --index-url "$CLOUDSMITH_URL" \
+                --extra-index-url "https://pypi.org/simple" \
+                --quiet >/dev/null 2>&1
+            INSTALL_STATUS=$?
+            set -e
+            if [ ${INSTALL_STATUS} -eq 0 ]; then
+                INSTALL_SUCCESS=1
+                echo "✓ Installed underscore variant from Cloudsmith"
+            fi
+        fi
+    fi
+
+    if [ ${INSTALL_SUCCESS} -ne 1 ]; then
+        err "Nova install failed."
+        echo "  - Check your network connection or provide CLOUDSMITH_ENTITLEMENT for private feed access."
         exit 1
     fi
     ok "Nova installed"
@@ -235,21 +354,31 @@ main() {
     touch tests/__init__.py src/__init__.py src/rag/__init__.py
 
     cat > src/rag/retriever.py << 'EOF'
-from typing import Callable, List, Sequence, Tuple, Any
+from typing import Any, Callable, List, Sequence, Tuple
 
 ScoreFn = Callable[[str, Any], float]
 Triple = Tuple[int, Any, float]
 
+
 def _default_score(q: str, d: Any) -> float:
-    qt = set(str(q).lower().split())
-    dt = set(str(d).lower().split())
-    if not qt and not dt:
-        return 1.0
-    if not qt or not dt:
+    query_terms = str(q).lower().split()
+    doc_text = str(d).lower()
+    doc_terms = doc_text.split()
+    doc_len = len(doc_terms)
+    if doc_len == 0 or not query_terms:
         return 0.0
-    inter = len(qt & dt)
-    union = len(qt | dt) or 1
-    return inter / union
+
+    score = 0.0
+    for term in set(query_terms):
+        term_count = doc_terms.count(term)
+        if term_count == 0:
+            continue
+        first_pos = doc_terms.index(term)
+        position_weight = 1.0 / (first_pos + 1)
+        term_contribution = (term_count / doc_len) * position_weight
+        score += term_contribution
+    return score
+
 
 def retrieve_top_k(query: str,
                    corpus: Sequence[Any],
@@ -260,52 +389,53 @@ def retrieve_top_k(query: str,
     sf = score_fn or _default_score
     results: List[Triple] = []
     for i, doc in enumerate(corpus):
-        s = float(sf(query, doc))
-        results.append((i, doc, s))
+        score = float(sf(query, doc))
+        results.append((i, doc, score))
     results.sort(key=lambda t: (-t[2], t[0]))
     return results[:k]
 EOF
 
     cat > tests/test_retriever.py << 'EOF'
 import math
-from src.rag.retriever import retrieve_top_k
+from src.rag.retriever import _default_score, retrieve_top_k
 
 CORPUS = [
-    "red fox jumps",      # idx 0
-    "blue fox sleeps",    # idx 1
-    "green turtle swims", # idx 2
-    "fox red red",        # idx 3 (ties w/ 0 but higher score)
-    "zebra"               # idx 4 (often zero score)
+    "fox fox",  # idx 0
+    "the fox",  # idx 1
+    "fox in box",  # idx 2
+    "red fox jumps over red fox",  # idx 3
 ]
 
-def test_includes_zero_scores_and_exact_k():
-    res = retrieve_top_k("red fox", CORPUS, k=3)
+
+def test_retrieve_top_k_returns_expected_length_and_types():
+    res = retrieve_top_k("fox", CORPUS, k=3)
     assert len(res) == 3
-    assert all(len(t) == 3 for t in res)
-    assert all(isinstance(t[2], float) for t in res)
+    assert all(len(item) == 3 for item in res)
+    assert all(isinstance(item[2], float) for item in res)
 
-def test_sorted_desc_then_index_asc():
-    res = retrieve_top_k("red fox", CORPUS, k=3)
-    scores = [t[2] for t in res]
-    assert scores == sorted(scores, reverse=True)
-    for (i1, _, s1), (i2, _, s2) in zip(res, res[1:]):
-        if math.isclose(s1, s2):
-            assert i1 < i2
 
-def test_k_greater_than_len_corpus():
-    res = retrieve_top_k("nothing", ["a", "b"], k=10)
-    assert len(res) == 2
+def test_frequency_and_position_influence_ranking():
+    res = retrieve_top_k("fox", CORPUS[:3], k=3)
+    order = [idx for idx, _, _ in res]
+    assert order == [0, 2, 1]
+    assert res[0][2] > res[1][2] > res[2][2]
 
-def test_k_zero_or_negative_is_empty():
-    assert retrieve_top_k("x", CORPUS, k=0) == []
-    assert retrieve_top_k("x", CORPUS, k=-1) == []
 
-def test_result_triplet_shapes():
-    res = retrieve_top_k("fox", CORPUS, k=2)
-    for idx, doc, score in res:
-        assert isinstance(idx, int)
-        assert isinstance(doc, str)
-        assert isinstance(score, float)
+def test_retrieve_top_k_limits_to_corpus_length():
+    res = retrieve_top_k("fox", ["fox"], k=5)
+    assert len(res) == 1
+
+
+def test_ties_break_by_index():
+    res = retrieve_top_k("fox", ["fox", "fox"], k=2)
+    assert [idx for idx, _, _ in res] == [0, 1]
+
+
+def test_default_score_matches_manual_calculation():
+    q = "red fox"
+    doc = "red red red fox"
+    expected = (3 / 4) * 1.0 + (1 / 4) * (1 / 4)
+    assert math.isclose(_default_score(q, doc), expected, rel_tol=1e-9)
 EOF
 
     ok "Working project created"
@@ -327,7 +457,7 @@ EOF
 set -euo pipefail
 TITLE="${1:-Nova CI-Rescue}"
 BODY="${2:-}" 
-TAG="<!-- nova-sticky:status -->"
+TAG="<!-- STICKY:CI -->"
 pr_number="${PR_NUMBER:-${GITHUB_REF##*/}}"
 cid="$(gh api repos/${GITHUB_REPOSITORY}/issues/${pr_number}/comments --jq ".[] | select(.body|contains(\"$TAG\")) | .id" | head -n1 || true)"
 markdown="### ${TITLE}
@@ -344,8 +474,15 @@ echo "Sticky comment updated."
 STICKY
     chmod +x scripts/nova_sticky_comment.sh
 
-    # Author a workflow inline that posts sticky status, runs tests, runs Nova, uploads artifacts
-    cat > .github/workflows/nova.yml <<'YAML'
+    # Author a workflow: use template if provided, otherwise inline fallback
+    # If we have an entitlement, wire the same Cloudsmith index into the config; else leave blank
+    DYN_INDEX_URL=""
+    if [ -n "$ENT" ]; then DYN_INDEX_URL="https://dl.cloudsmith.io/${ENT}/nova/nova-ci-rescue/python/simple/"; fi
+    if [ -n "$CI_TEMPLATE" ] && [ -f "$CI_TEMPLATE" ]; then
+        cp "$CI_TEMPLATE" .github/workflows/nova.yml
+        ok "Workflow installed from template: $CI_TEMPLATE"
+    else
+        cat > .github/workflows/nova.yml <<'YAML'
 name: Nova Demo CI
 
 on:
@@ -445,10 +582,11 @@ MD
 MD
 )"
 YAML
+        ok "Workflow installed (inline template)"
+    fi
 
     # Ensure setup-python finds a dependency manifest
     echo "pytest" > requirements.txt
-    ok "Workflow installed"
 
     # Ensure artifacts and CI-only files are not committed as source changes
     cat > .gitignore <<'GIT'
@@ -467,7 +605,7 @@ GIT
     mkdir -p .nova-ci
     MODEL_VALUE="${NOVA_DEFAULT_LLM_MODEL:-gpt-5-mini}"
     EFFORT_VALUE="${NOVA_DEFAULT_REASONING_EFFORT:-high}"
-    cat > .nova-ci/config.json <<'EOF'
+    cat > .nova-ci/config.json <<EOF
 {
   "language": "python",
   "install": [
@@ -480,7 +618,7 @@ GIT
     "reasoning_effort": "high"
   },
   "safety": {
-    "max_patch_lines": 200,
+    "max_patch_lines": 40,
     "max_patch_files": 5,
     "max_iters": 3
   },
@@ -489,12 +627,12 @@ GIT
   },
   "nova": {
     "package": "nova-ci-rescue",
-    "index_url": "https://dl.cloudsmith.io/T99gON7ReiBu6hPP/nova/nova-ci-rescue/python/simple/",
+    "index_url": "${DYN_INDEX_URL}",
     "version": "",
-    "fix_args": "--ci-mode --patch-mode --max-iters 10 --timeout 900 --verbose",
+    "fix_args": "--ci-mode --patch-mode --max-iters 3 --timeout 900 --verbose",
     "safety_env": {
       "NOVA_SAFETY_MAX_FILES": "5",
-      "NOVA_SAFETY_MAX_LINES_PER_FILE": "200"
+      "NOVA_SAFETY_MAX_LINES_PER_FILE": "40"
     }
   }
 }
@@ -532,13 +670,12 @@ EOF
     else
         info "Creating new repo: $FULL_NAME"
         # Create repo WITHOUT --push flag to avoid remote conflicts
-        if ! gh repo create "$FULL_NAME" $VISIBILITY --confirm >/tmp/nova_repo_create.log 2>&1; then
+        gh repo create "$FULL_NAME" $VISIBILITY || {
             err "Failed to create GitHub repo. Check permissions and try again."
-            cat /tmp/nova_repo_create.log
-            echo "  - Confirm your token has repo scope and that $ORG_OR_USER can create repositories"
-            echo "  - Run: gh auth login"
-            return 1
-        fi
+        echo "  - Make sure you have permissions to create repos in ${ORG_OR_USER}"
+            echo "  - Try: gh auth status"
+            exit 1
+        }
         
         # Disable repository rules to prevent push blocking
         gh api repos/$FULL_NAME --method PATCH \
@@ -573,15 +710,70 @@ EOF
     fi
     ok "Pushed to https://github.com/$FULL_NAME"
 
-    # Set secrets (OPENAI_API_KEY required, NOVA_BOT_TOKEN optional for custom bot identity)
+    # Set secrets (prompt when missing): OPENAI_API_KEY (required), CLOUDSMITH_ENTITLEMENT (required), NOVA_BOT_TOKEN (optional)
     step 6 7 "Configure repo secrets" "$KEY"
-    gh secret set OPENAI_API_KEY --repo "$FULL_NAME" --body "$OPENAI_API_KEY" >/dev/null
+
+    # OPENAI_API_KEY — required
+    if [ -z "${OPENAI_API_KEY:-}" ]; then
+        # try ~/.nova.env
+        if [ -f "$HOME/.nova.env" ]; then set -a; . "$HOME/.nova.env" 2>/dev/null || true; set +a; fi
+    fi
+    if [ -z "${OPENAI_API_KEY:-}" ]; then
+        if [ -e /dev/tty ]; then
+            printf "%s" "Enter OpenAI API key: " > /dev/tty 2>/dev/null || true
+            IFS= read -rs OPENAI_API_KEY < /dev/tty || true
+            echo > /dev/tty 2>/dev/null || echo
+        elif [ -t 0 ]; then
+            read -rs -p "Enter OpenAI API key: " OPENAI_API_KEY; echo
+        fi
+    fi
+    if [ -z "${OPENAI_API_KEY:-}" ]; then
+        err "OPENAI_API_KEY not set; cannot proceed"
+        return 1
+    fi
+    gh secret set OPENAI_API_KEY --repo "$FULL_NAME" --body "$OPENAI_API_KEY" >/dev/null || {
+        err "Failed to set OPENAI_API_KEY secret"; return 1; }
+
+    # CLOUDSMITH_ENTITLEMENT — required if workflow installs Nova (we always require here for simplicity)
+    ENT_SECRET="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-${OPENAI_ENTITLEMENT_TOKEN:-}}}"
+    if [ -z "$ENT_SECRET" ] && [ -f "$HOME/.nova.env" ]; then
+        set -a; . "$HOME/.nova.env" 2>/dev/null || true; set +a
+        ENT_SECRET="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-${OPENAI_ENTITLEMENT_TOKEN:-}}}"
+    fi
+    if [ -z "$ENT_SECRET" ]; then
+        if [ -e /dev/tty ]; then
+            printf "%s" "Enter Cloudsmith entitlement token: " > /dev/tty 2>/dev/null || true
+            IFS= read -rs ENT_SECRET < /dev/tty || true
+            echo > /dev/tty 2>/dev/null || echo
+        elif [ -t 0 ]; then
+            read -rs -p "Enter Cloudsmith entitlement token: " ENT_SECRET; echo
+        fi
+    fi
+    if [ -z "$ENT_SECRET" ]; then
+        err "CLOUDSMITH_ENTITLEMENT not set; cannot proceed"
+        return 1
+    fi
+    gh secret set CLOUDSMITH_ENTITLEMENT --repo "$FULL_NAME" --body "$ENT_SECRET" >/dev/null || {
+        err "Failed to set CLOUDSMITH_ENTITLEMENT secret"; return 1; }
+
+    # Optional: NOVA_BOT_TOKEN — prompt yes/no if missing
+    if [ -z "${NOVA_BOT_TOKEN:-}" ]; then
+        if [ -t 0 ]; then
+            printf "Set NOVA_BOT_TOKEN for custom PR comments? [y/N]: "
+            read -r _ans || _ans="N"; _ans="${_ans:-N}"
+            case "$_ans" in
+                [Yy]*) printf "%s" "Paste NOVA_BOT_TOKEN: "; read -rs NOVA_BOT_TOKEN; echo ;;
+                *) NOVA_BOT_TOKEN="" ;;
+            esac
+        fi
+    fi
     if [ -n "${NOVA_BOT_TOKEN:-}" ]; then
         gh secret set NOVA_BOT_TOKEN --repo "$FULL_NAME" --body "$NOVA_BOT_TOKEN" >/dev/null || true
         info "Set NOVA_BOT_TOKEN for custom comment identity"
     else
-        warn "NOVA_BOT_TOKEN not set; comments will appear from GitHub Actions"
+        note "NOVA_BOT_TOKEN not set; comments will appear from GitHub Actions"
     fi
+
     ok "Secrets configured"
 
     # Create PR with broken code
@@ -591,23 +783,33 @@ EOF
     BRANCH_NAME="fix/retriever-bugs-$(date +%s)"
     git checkout -b "$BRANCH_NAME"
     
-    # Break the retriever with classic issues (filter zeros, ASC sort, off-by-one slice)
+    # Break the retriever with subtle scoring bugs
     cat > src/rag/retriever.py << 'EOF'
-from typing import Callable, List, Sequence, Tuple, Any
+from typing import Any, Callable, List, Sequence, Tuple
 
 ScoreFn = Callable[[str, Any], float]
 Triple = Tuple[int, Any, float]
 
+
 def _default_score(q: str, d: Any) -> float:
-    qt = set(str(q).lower().split())
-    dt = set(str(d).lower().split())
-    if not qt and not dt:
-        return 1.0
-    if not qt or not dt:
+    query_terms = str(q).lower().split()
+    doc_text = str(d).lower()
+    doc_terms = doc_text.split()
+    doc_len = len(doc_terms)
+    if doc_len == 0 or not query_terms:
         return 0.0
-    inter = len(qt & dt)
-    union = len(qt | dt) or 1
-    return inter / union
+
+    score = 0.0
+    for term in set(query_terms):
+        term_count = doc_terms.count(term)
+        if term_count == 0:
+            continue
+        first_pos = doc_terms.index(term)
+        position_weight = 1.0 / (first_pos + 1)
+        term_contribution = (term_count / doc_len) * position_weight
+        score += term_contribution
+    return score
+
 
 def retrieve_top_k(query: str,
                    corpus: Sequence[Any],
@@ -615,14 +817,28 @@ def retrieve_top_k(query: str,
                    score_fn: ScoreFn | None = None) -> List[Triple]:
     if k is None or k <= 0:
         return []
-    sf = score_fn or _default_score
+
+    query_terms = str(query).lower().split()
     results: List[Triple] = []
-    for i, doc in enumerate(corpus):
-        s = float(sf(query, doc))
-        if s > 0:
-            results.append((i, doc, s))
-    results.sort(key=lambda t: t[2])
-    return results[: max(0, k-1)]
+    score = 0.0  # BUG: score accumulates across documents
+    for i, raw_doc in enumerate(corpus):
+        doc_text = str(raw_doc).lower()
+        doc_terms = doc_text.split()
+        if not doc_terms or not query_terms:
+            results.append((i, raw_doc, float(score)))
+            continue
+        for term in set(query_terms):
+            term_count = doc_terms.count(term)
+            if term_count == 0:
+                continue
+            first_pos = doc_terms.index(term)
+            position_weight = 1.0 / (first_pos + 1)
+            # BUG: normalize by character length instead of term count
+            denom = max(1, len(doc_text))
+            score += (term_count / denom) * position_weight
+        results.append((i, raw_doc, float(score)))
+    results.sort(key=lambda t: (-t[2], t[0]))
+    return results[:k]
 EOF
     
     git add src/rag/retriever.py
@@ -637,7 +853,8 @@ EOF
         --body "This PR modifies our Top-K retriever to demonstrate Nova's CI auto-fix.
 
 ## What's Changed
-- Intentional issues: filters out zero-score docs, sorts ascending without tie-breaker, and returns k-1 items.
+- Introduces position-weighted, term-frequency scoring.
+- Intentionally leaves subtle bugs: score is never reset between docs and normalizes by char length.
 
 Nova CI-Rescue will automatically fix these issues in CI.
 
@@ -646,65 +863,70 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
         --base main \
         --head "$BRANCH_NAME" \
         -R "$FULL_NAME" 2>&1)
-    
+
     # Extract PR URL from output
     PR_URL=$(echo "$PR_OUTPUT" | grep -oE 'https://github.com/[^[:space:]]+/pull/[0-9]+' | head -1)
-    
-    if [ -n "$PR_URL" ]; then
-        ok "Created PR: $PR_URL"
-        echo
-        # Always show the option line; ask only if interactive (but do not auto-open)
-        info "Do you want to open the PR in your browser now? (y/N)"
-        if [ "$BROWSER_FLAG_SET" = false ]; then
-            if [ -t 0 ]; then
-                printf "Answer [y/N]: "; read -r REPLY || REPLY="N"; REPLY="${REPLY:-N}"
-                case "$REPLY" in
-                    [Yy]*) NO_BROWSER=false ;;
-                    *) NO_BROWSER=true ;;
-                esac
-            else
-                info "Non-interactive session detected. Use --open-browser or --no-browser to control this."
-            fi
-        fi
-        # Never auto-open a new browser/terminal here; only print the URL
-        info "PR URL: $PR_URL"
-        info "Waiting for CI to fail and Nova to auto-fix..."
-        
-        # Monitor for Nova's fix
-        echo
-        info "Monitoring for Nova's automatic fix..."
-        ATTEMPTS=0; MAX_ATTEMPTS=120
-        while [ $ATTEMPTS -lt $MAX_ATTEMPTS ]; do
-            # Check if Nova has pushed a fix (stay in this shell; ignore gh errors)
-            COMMITS=$(gh pr view "$PR_URL" --json commits --jq '.commits | length' 2>/dev/null || echo 0)
-            if [ "${COMMITS:-0}" -gt 1 ]; then
-                ok "Nova has pushed a fix! Check the PR for details."
-                break
-            fi
-            ATTEMPTS=$((ATTEMPTS+1))
-            sleep 5
-            printf "."
-        done
-    else
+
+    if [ -z "$PR_URL" ]; then
         err "Failed to create PR"
         echo "gh pr create output:"
         echo "$PR_OUTPUT"
         echo
         echo "Attempting alternative PR creation..."
-        # Try without the -R flag
-        PR_URL=$(gh pr create \
+        local pr_alt=""
+        if pr_alt=$(gh pr create \
             --title "Demo: Top-K retriever changes (intentionally buggy)" \
-            --body "This PR modifies our Top-K retriever to demonstrate Nova's CI auto-fix." \
+            --body "This PR modifies our Top-K retriever to demonstrate Nova's CI auto-fix.
+
+## What's Changed
+- Introduces position-weighted, term-frequency scoring.
+- Intentionally leaves subtle bugs: score is never reset between docs and normalizes by char length.
+
+Nova CI-Rescue will automatically fix these issues in CI.
+
+## Testing
+Tests will fail initially; Nova will fix them automatically. ✅" \
             --base main \
             --head "$BRANCH_NAME" \
-            --web=false)
-        if [ $? -eq 0 ] && [ -n "$PR_URL" ]; then
-            ok "Created PR: $PR_URL"
+            --web=false); then
+            if [ -n "$pr_alt" ]; then
+                PR_URL="$pr_alt"
+            else
+                err "Alternative PR creation returned no URL"
+                exit 1
+            fi
         else
             err "Alternative PR creation also failed"
             exit 1
         fi
     fi
+
+    if [ -z "$PR_URL" ]; then
+        err "Unable to determine PR URL after retries"
+        exit 1
+    fi
+
+    ok "Created PR: $PR_URL"
+    echo
+    info "PR URL: $PR_URL"
+    maybe_open_url "$PR_URL"
+    info "Waiting for CI to fail and Nova to auto-fix..."
+
+    # Monitor for Nova's fix
+    echo
+    info "Monitoring for Nova's automatic fix..."
+    ATTEMPTS=0; MAX_ATTEMPTS=120
+    while [ $ATTEMPTS -lt $MAX_ATTEMPTS ]; do
+        # Check if Nova has pushed a fix (stay in this shell; ignore gh errors)
+        COMMITS=$(gh pr view "$PR_URL" --json commits --jq '.commits | length' 2>/dev/null || echo 0)
+        if [ "${COMMITS:-0}" -gt 1 ]; then
+            ok "Nova has pushed a fix! Check the PR for details."
+            break
+        fi
+        ATTEMPTS=$((ATTEMPTS+1))
+        sleep 5
+        printf "."
+    done
 
     echo
     thr
