@@ -2,13 +2,19 @@
 set -euo pipefail
 
 RELEASE="v0.1.0"
-BASE="https://github.com/nova-ci-rescue/nova-quickstart-payload/releases/download/${RELEASE}"
-ARCHIVE="/tmp/nova-quickstart-${RELEASE}.tar.gz"
-CHECKSUM="/tmp/nova-quickstart-${RELEASE}.sha256"
+OWNER_REPO="nova-ci-rescue/nova-quickstart-payload"
+BASE="https://github.com/${OWNER_REPO}/releases/download/${RELEASE}"
 
-curl -fsSL "$BASE/nova-quickstart.tar.gz" -o "$ARCHIVE"
-curl -fsSL "$BASE/nova-quickstart.tar.gz.sha256" -o "$CHECKSUM"
-shasum -a 256 -c "$CHECKSUM"
+# Use filenames that match the checksum content
+ARCHIVE_BASENAME="nova-quickstart.tar.gz"
+ARCHIVE="/tmp/${ARCHIVE_BASENAME}"
+CHECKSUM="/tmp/${ARCHIVE_BASENAME}.sha256"
+
+curl -fsSL "$BASE/${ARCHIVE_BASENAME}" -o "$ARCHIVE"
+curl -fsSL "$BASE/${ARCHIVE_BASENAME}.sha256" -o "$CHECKSUM"
+
+# Verify checksum from the same directory the checksum expects
+(cd /tmp && shasum -a 256 -c "${CHECKSUM}")
 
 WORKDIR="$(mktemp -d)"
 tar -xzf "$ARCHIVE" -C "$WORKDIR"
