@@ -908,6 +908,7 @@ EOF
     
     # Create PR
     info "Creating PR with broken retriever..."
+    info "Using repo: $FULL_NAME, branch: $BRANCH_NAME"
     set +e  # Temporarily allow errors to capture output
     PR_OUTPUT=$(gh pr create \
         --title "Demo: Top-K retriever changes (intentionally buggy)" \
@@ -926,6 +927,7 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
         -R "$FULL_NAME" 2>&1)
     PR_EXIT_CODE=$?
     set -e
+    info "PR creation exit code: $PR_EXIT_CODE"
 
     # Extract PR URL from output
     PR_URL=$(echo "$PR_OUTPUT" | grep -oE 'https://github.com/[^[:space:]]+/pull/[0-9]+' | head -1)
