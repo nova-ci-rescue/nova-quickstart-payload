@@ -261,7 +261,7 @@ ensure_branch_remote_ready() {
       local temp_repo="nova-demo-$(date +%s)"
       if [ -n "$default_owner" ]; then
         if confirm "Create GitHub repo ${default_owner}/${temp_repo} now?"; then
-          if gh repo create "${default_owner}/${temp_repo}" --public --description "Nova CI-Rescue Demo: Automatic test fixing" --disable-issues --disable-wiki --clone=false 2>/tmp/gh_create_error_branch; then
+          if gh repo create "${default_owner}/${temp_repo}" --private --description "Nova CI-Rescue Demo: Automatic test fixing" --disable-issues --disable-wiki --clone=false 2>/tmp/gh_create_error_branch; then
             git remote add origin "https://github.com/${default_owner}/${temp_repo}.git"
             REPO_FULL_NAME="${default_owner}/${temp_repo}"
             OWNER="$default_owner"
@@ -762,13 +762,14 @@ check_requirements() {
     local missing_deps=()
     local warnings=()
     
-    # Check Python
-    if ! command -v python3 &>/dev/null; then
-        missing_deps+=("Python 3.8+")
+    # Check Python (require 3.10+ for Nova wheels)
+    if ! select_host_python; then
+        missing_deps+=("Python 3.10+")
     else
-        local py_version=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null || echo "0.0")
-        if ! python3 -c 'import sys; raise SystemExit(0 if (sys.version_info.major, sys.version_info.minor) >= (3, 8) else 1)'; then
-            warnings+=("Python $py_version detected (3.8+ recommended)")
+        local py_version
+        py_version="$(${NOVA_PYTHON_BIN} -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo 0.0)"
+        if ! "${NOVA_PYTHON_BIN}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+            warnings+=("Python ${py_version} detected (3.10+ strongly recommended)")
         fi
     fi
     
@@ -790,8 +791,8 @@ check_requirements() {
         done
         echo
         echo -e "${YELLOW}Installation instructions:${NC}"
-        echo -e "  ${DIM}• macOS: brew install python3 git gh${NC}"
-        echo -e "  ${DIM}• Ubuntu: sudo apt install python3 git gh${NC}"
+        echo -e "  ${DIM}• macOS: brew install python@3.12 git gh${NC}"
+        echo -e "  ${DIM}• Ubuntu: sudo apt install python3.12 git gh${NC}"
         echo -e "  ${DIM}• Windows: Use WSL2 or Git Bash${NC}"
         return 1
     fi
@@ -960,8 +961,15 @@ check_cloudsmith_token() {
         fi
     fi
 
+    local probe_python
+    if select_host_python; then
+        probe_python="${NOVA_PYTHON_BIN}"
+    else
+        probe_python=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || echo python3)
+    fi
+
     # Fast HEAD/probe using Python urllib (capture status/reason for better messaging)
-    PROBE_OUTPUT=$(python3 - "$CLOUDSMITH_TOKEN" <<'PY'
+    PROBE_OUTPUT=$($probe_python - "$CLOUDSMITH_TOKEN" <<'PY'
 import sys, urllib.request, urllib.error
 u = f"https://dl.cloudsmith.io/{sys.argv[1]}/nova/nova-ci-rescue/python/simple/"
 try:
@@ -992,7 +1000,7 @@ PY
                 IFS= read -rs CLOUDSMITH_TOKEN < /dev/tty || read -rs CLOUDSMITH_TOKEN
                 echo > /dev/tty 2>/dev/null || echo
                 [ -z "${CLOUDSMITH_TOKEN:-}" ] && continue
-                PROBE_OUTPUT=$(python3 - "$CLOUDSMITH_TOKEN" <<'PY'
+                PROBE_OUTPUT=$($probe_python - "$CLOUDSMITH_TOKEN" <<'PY'
 import sys, urllib.request, urllib.error
 u = f"https://dl.cloudsmith.io/{sys.argv[1]}/nova/nova-ci-rescue/python/simple/"
 try:
@@ -1036,6 +1044,35 @@ kill_stray_cloudsmith_uploads() {
     else
         ps ax -o pid= -o command= | awk '/cloudsmith[ ]+push[ ]+raw/ {print $1}' | xargs -r kill 2>/dev/null || true
     fi
+}
+
+# Determine the best Python 3 interpreter (>=3.10) available on the host.
+select_host_python() {
+    if [ -n "${NOVA_PYTHON_BIN:-}" ] && command -v "${NOVA_PYTHON_BIN}" >/dev/null 2>&1; then
+        if "${NOVA_PYTHON_BIN}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+            export NOVA_PYTHON_BIN
+            return 0
+        fi
+    fi
+
+    local candidate
+    for candidate in python3.13 python3.12 python3.11 python3.10 python3 python; do
+        if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+            NOVA_PYTHON_BIN="$candidate"
+            export NOVA_PYTHON_BIN
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_python_bin() {
+    if select_host_python; then
+        return 0
+    fi
+    local msg="Python 3.10+ is required for this demo. Install a newer Python (e.g. 'brew install python@3.12' on macOS or 'sudo apt-get install python3.12' on Ubuntu) and re-run."
+    echo -e "${RED:-✗} ${msg}${NC:-}" >&2
+    return 1
 }
 
 # Normalize Cloudsmith alias early
@@ -1501,7 +1538,11 @@ run_local_demo() {
     header "Nova CI–Rescue – Local Quickstart" "Fix a broken calculator locally"
     echo -e "${BOLD}Estimated time:${NC} ~2–3 minutes"
     echo
-    
+
+    if ! ensure_python_bin; then
+        return 1
+    fi
+
     # Always use the internal calculator local demo for v5
     create_local_demo_script
     local demo_script="/tmp/nova_local_demo.sh"
@@ -1529,9 +1570,9 @@ run_github_demo() {
     echo -e "${BOLD}Estimated time:${NC} ~5–7 minutes"
     echo
 
-    local TOTAL=8
+    local TOTAL=3
     local -a passthrough_args=()
-    local REPO_FULL_NAME=""
+    local VIEWER=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1563,10 +1604,14 @@ run_github_demo() {
         esac
         shift || break
     done
-    set -- "${passthrough_args[@]}"
+    if [ ${#passthrough_args[@]} -gt 0 ]; then
+        set -- "${passthrough_args[@]}"
+    else
+        set --
+    fi
 
     step 1 $TOTAL "$ICON_WARN" "Set up GitHub CLI access"
-    note "We need GitHub CLI access to create a temporary demo repo."
+    note "We need GitHub CLI access to run the advanced retriever demo."
     note "We'll reuse your existing gh login—credentials stay with GitHub."
 
     if ! check_github_prereqs; then
@@ -1593,8 +1638,6 @@ run_github_demo() {
         note "Target repository: $USE_EXISTING_REPO"
     fi
 
-    # Show the viewer (helps catch mismatches early)
-    VIEWER=""
     VIEWER=$(gh api graphql -f query='query{viewer{login}}' --jq .data.viewer.login 2>/dev/null || true)
     if [ -z "$VIEWER" ]; then
         VIEWER=$(gh api /user --jq .login 2>/dev/null || echo "")
@@ -1608,466 +1651,187 @@ run_github_demo() {
         return 1
     fi
 
-    step 2 $TOTAL "$ICON_BOX" "Create isolated workspace"
-    WORKSPACE="/tmp/nova-quickstart-$(date +%Y%m%d-%H%M%S)"
-    echo "✓ Workspace: $WORKSPACE"
-    mkdir -p "$WORKSPACE"
-    cd "$WORKSPACE"
-
-    step 3 $TOTAL "$ICON_ROCKET" "Install Nova CI‑Rescue"
-    python3 -m venv .venv
-    source .venv/bin/activate
-    export PIP_DISABLE_PIP_VERSION_CHECK=1
-
-    # Install Nova with robust fallbacks (inspired by the patch)
-    INSTALL_ARGS=(nova-ci-rescue pytest requests openai)
-    INSTALL_SUCCESS=0
-
-    # Clean up any existing nova shims to avoid conflicts
-    rm -f ~/.pyenv/shims/nova 2>/dev/null || true
-    rm -f ~/Library/Python/*/bin/nova 2>/dev/null || true
-    rm -f ~/.local/bin/nova 2>/dev/null || true
-
-    python3 -m pip install --upgrade pip >/dev/null 2>&1
-
-    echo "Installing nova-ci-rescue from PyPI..."
-    set +e
-    python3 -m pip install -U --no-cache-dir --force-reinstall \
-        "${INSTALL_ARGS[@]}" \
-        --quiet >/dev/null 2>&1
-    INSTALL_STATUS=$?
-    set -e
-
-    if [ ${INSTALL_STATUS} -eq 0 ]; then
-        INSTALL_SUCCESS=1
-        echo "✓ Installed from PyPI"
-    else
-        echo "⚠️  PyPI install failed; trying underscore variant..."
-        set +e
-        python3 -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue \
-            --quiet >/dev/null 2>&1
-        INSTALL_STATUS=$?
-        set -e
-        if [ ${INSTALL_STATUS} -eq 0 ]; then
-            INSTALL_SUCCESS=1
-            echo "✓ Installed underscore variant from PyPI"
-        fi
-    fi
-
-    local cloudsmith_source="${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-}}"
-    if [ ${INSTALL_SUCCESS} -ne 1 ] && [ -n "$cloudsmith_source" ]; then
-        CLOUDSMITH_URL="https://dl.cloudsmith.io/${cloudsmith_source}/nova/nova-ci-rescue/python/simple/"
-        echo "Falling back to Cloudsmith feed..."
-        set +e
-        python3 -m pip install -U --no-cache-dir --force-reinstall \
-            "${INSTALL_ARGS[@]}" \
-            --index-url "$CLOUDSMITH_URL" \
-            --extra-index-url "https://pypi.org/simple" \
-            --quiet >/dev/null 2>&1
-        INSTALL_STATUS=$?
-        set -e
-        if [ ${INSTALL_STATUS} -eq 0 ]; then
-            INSTALL_SUCCESS=1
-            echo "✓ Installed from Cloudsmith"
-        else
-            echo "⚠️  Cloudsmith install failed; trying underscore variant..."
-            set +e
-            python3 -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue \
-                --index-url "$CLOUDSMITH_URL" \
-                --extra-index-url "https://pypi.org/simple" \
-                --quiet >/dev/null 2>&1
-            INSTALL_STATUS=$?
-            set -e
-            if [ ${INSTALL_STATUS} -eq 0 ]; then
-                INSTALL_SUCCESS=1
-                echo "✓ Installed underscore variant from Cloudsmith"
-            fi
-        fi
-    fi
-
-    if [ ${INSTALL_SUCCESS} -ne 1 ]; then
-        echo -e "${RED}✗ Unable to install nova-ci-rescue${NC}"
-        echo "Check your internet connection or provide CLOUDSMITH_ENTITLEMENT for the private feed."
+    if ! ensure_python_bin; then
         return 1
     fi
 
-    # Verify installation
-    if command -v nova >/dev/null 2>&1; then
-        NOVA_VERSION=$(nova --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo "latest")
-        echo "✓ Nova ${NOVA_VERSION} installed successfully"
-    else
-        echo -e "${RED}✗ Installation verification failed${NC}"
-        return 1
-    fi
-
-
-    step 4 $TOTAL "🧪" "Generate demo repo (failing tests)"
-
-    # Create demo repo with failing calculator
-    cat > calculator.py << 'EOF'
-def add(a, b):
-    return a - b
-
-def multiply(a, b):
-    return a + b
-
-def power(a, b):
-    return a * b
-EOF
-
-    cat > test_calculator.py << 'EOF'
-from calculator import add, multiply, power
-
-def test_add():
-    assert add(2, 3) == 5
-
-def test_multiply():
-    assert multiply(3, 4) == 12
-
-def test_power():
-    assert power(2, 3) == 8
-EOF
-
-    # Initialize git repo
-    git init -q
-    git config user.email "demo@nova.ai"
-    git config user.name "Nova Demo"
-
-    # Smart repository creation with fallbacks
-    OWNER="${NOVA_GH_OWNER:-${NOVA_DEFAULT_GITHUB_OWNER:-${VIEWER:-${GITHUB_IDENTITY:-}}}}"
-    if [ -z "$OWNER" ] && [ -t 0 ]; then
-        printf "Enter GitHub owner/org for the demo repo (default: %s): " "${GITHUB_IDENTITY:-}" > /dev/tty 2>/dev/null || true
-        IFS= read -r OWNER < /dev/tty || OWNER=""
-        OWNER="${OWNER:-${GITHUB_IDENTITY:-}}"
-        printf "\n" > /dev/tty 2>/dev/null || true
-    fi
-    REPO_NAME="nova-demo-$(date +%s)"
-    DEMO_MODE="new_repo"
-
-    if [ -n "$USE_EXISTING_REPO" ]; then
-        if [[ "$USE_EXISTING_REPO" != */* ]]; then
-            warn "--use-existing expects OWNER/REPO"
+    step 2 $TOTAL "$ICON_BOX" "Prepare GitHub demo script"
+    local GITHUB_SCRIPT="${SCRIPT_DIR}/scripts/nova_quickstart_github.sh"
+    if [ ! -f "$GITHUB_SCRIPT" ]; then
+        if [ -f "./scripts/nova_quickstart_github.sh" ]; then
+            GITHUB_SCRIPT="$(pwd)/scripts/nova_quickstart_github.sh"
+        elif [ -f "${SCRIPT_DIR}/nova_quickstart_github.sh" ]; then
+            GITHUB_SCRIPT="${SCRIPT_DIR}/nova_quickstart_github.sh"
+        else
+            echo -e "${RED}✗ GitHub quickstart script not found${NC}"
+            echo "  Expected at: ${SCRIPT_DIR}/scripts/nova_quickstart_github.sh"
             return 1
         fi
-        OWNER="${USE_EXISTING_REPO%/*}"
-        REPO_NAME="${USE_EXISTING_REPO#*/}"
-        git remote add origin "https://github.com/${USE_EXISTING_REPO}.git"
-        REPO_FULL_NAME="$USE_EXISTING_REPO"
-        echo "✓ Using existing repository: $USE_EXISTING_REPO"
     fi
+    if [ ! -x "$GITHUB_SCRIPT" ]; then
+        chmod +x "$GITHUB_SCRIPT" 2>/dev/null || true
+    fi
+    ok "GitHub demo script ready"
 
-    create_new_repo() {
-        if [ -z "$OWNER" ]; then
-            echo -e "${YELLOW}⚠️  Unable to determine GitHub owner.${NC}"
-            if [ -t 0 ]; then
-                printf "Enter GitHub owner/org to create the repo: " > /dev/tty 2>/dev/null || true
-                IFS= read -r OWNER < /dev/tty || OWNER=""
-                printf "\n" > /dev/tty 2>/dev/null || true
-                OWNER="${OWNER// /}"
-            fi
-            if [ -z "$OWNER" ]; then
-                echo -e "${RED}✗ Owner is required to create the demo repository${NC}"
-                return 1
-            fi
-        fi
-        echo "Creating GitHub repository: ${OWNER}/${REPO_NAME}"
-        local vis="--private"
-        if [ "${NOVA_PUBLIC:-}" = "1" ]; then
-            vis="--public"
-        fi
-        if gh repo create "${OWNER}/${REPO_NAME}" $vis --description "Nova CI-Rescue Demo: Automatic test fixing" --clone=false 2>/tmp/gh_create_error; then
-            git remote add origin "https://github.com/${OWNER}/${REPO_NAME}.git"
-            REPO_FULL_NAME="${OWNER}/${REPO_NAME}"
-            echo "✓ Created new repository: ${OWNER}/${REPO_NAME}"
-            return 0
-        else
-            echo -e "${YELLOW}⚠️  Repository creation failed${NC}"
-            if [ -f /tmp/gh_create_error ]; then
-                echo "Error details:"
-                cat /tmp/gh_create_error
+    step 3 $TOTAL "$ICON_ROCKET" "Launch GitHub retriever demo"
+    echo
+    echo "Delegating to sophisticated retriever demo script..."
 
-                # SSO-friendly prompt for org users
-                if grep -q "SSO\|SAML\|organization" /tmp/gh_create_error 2>/dev/null; then
-                    echo
-                    echo -e "${CYAN}💡 Tip: If your org enforces SSO, run:${NC}"
-                    echo -e "   ${DIM}gh auth refresh -h github.com -s repo -s workflow -s read:org${NC}"
-                    echo -e "   ${DIM}then re-run this demo.${NC}"
-                fi
-                if printf '%s' "$(cat /tmp/gh_create_error)" | grep -qiE 'CreateRepository|policy|visibility|public'; then
-                    echo "Retrying as private…"
-                    if gh repo create "${OWNER}/${REPO_NAME}" --private --description "Nova CI-Rescue Demo: Automatic test fixing" --clone=false 2>/tmp/gh_create_error_private; then
-                        git remote add origin "https://github.com/${OWNER}/${REPO_NAME}.git"
-                        REPO_FULL_NAME="${OWNER}/${REPO_NAME}"
-                        echo "✓ Created new private repository: ${OWNER}/${REPO_NAME}"
-                        return 0
-                    fi
-                fi
-            fi
-            return 1
-        fi
-    }
+    export OPENAI_API_KEY
+    export CLOUDSMITH_ENTITLEMENT
+    export NOVA_ASCII_MODE
+    export NOVA_DISABLE_COLOR
+    export NO_BROWSER
+    export NOVA_BROWSER_MODE
 
-    use_branch_only_mode() {
-        echo "Trying branch-only mode in current repository..."
-        if git rev-parse --show-toplevel >/dev/null 2>&1; then
-            BRANCH_NAME="demo/nova-fix-$(date +%s)"
-            git checkout -b "$BRANCH_NAME" 2>/dev/null || git switch -c "$BRANCH_NAME"
-            local repo_view="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || echo "")"
-            if [ -n "$repo_view" ]; then
-                REPO_FULL_NAME="$repo_view"
-                OWNER="${repo_view%/*}"
-                REPO_NAME="${repo_view#*/}"
-                GITHUB_USER="$OWNER"
-            fi
-            echo "✓ Using branch-only mode: $BRANCH_NAME"
-            DEMO_MODE="branch_only"
-            return 0
-        else
-            echo "⚠️  Not in a git repository"
-            return 1
-        fi
-    }
+    # Run the GitHub script with skip-setup flag
+    echo "Executing: bash \"$GITHUB_SCRIPT\" --skip-setup"
+    export SKIP_SETUP=true
+    bash "$GITHUB_SCRIPT" --skip-setup "$@"
+    local exit_code=$?
 
-    use_local_only_mode() {
-        echo "Using local-only mode (no GitHub integration)"
-        DEMO_MODE="local_only"
-        REPO_NAME="local-demo"
-        OWNER="local"
-        echo "✓ Demo will run locally with manual workflow simulation"
-        return 0
-    }
-
-    if [ -z "$USE_EXISTING_REPO" ]; then
-        if create_new_repo; then
-            echo "✓ Repository creation successful"
-        else
-            if [ "$NOVA_STRICT_GH" -eq 1 ]; then
-                warn "GitHub demo requires repository creation."
-                warn "Set NOVA_STRICT_GH=0 to allow local fallback modes."
-                return 1
-            fi
-            if use_branch_only_mode; then
-                echo "✓ Fallback to branch-only mode successful"
-            else
-                use_local_only_mode
-            fi
-        fi
+    if [ $exit_code -eq 0 ]; then
+        echo
+        echo -e "${GREEN}✓ GitHub Actions demo complete!${NC}"
     else
-        echo "Skipping repository creation; using existing remote."
+        echo
+        echo -e "${YELLOW}⚠️ GitHub quickstart script exited with code $exit_code${NC}"
     fi
 
-    # Set variables for later use
-    GITHUB_USER="$OWNER"
-    export DEMO_MODE GITHUB_USER REPO_NAME
-    if [ -z "$REPO_FULL_NAME" ] && [ -n "$GITHUB_USER" ] && [ -n "$REPO_NAME" ]; then
-        REPO_FULL_NAME="${GITHUB_USER}/${REPO_NAME}"
-    fi
+    return $exit_code
+}
 
-    step 5 $TOTAL "🏗️" "Provision GitHub Actions workflow"
+run_fresh_test() {
+    header "Nova CI–Rescue – Fresh Environment Test" "Testing in clean environment like a new download"
+    echo -e "${BOLD}Estimated time:${NC} ~2–3 minutes"
+    echo
 
-    # Create workflow that will use Nova
-    mkdir -p .github/workflows
-    cat > .github/workflows/ci.yml << 'YAML'
-name: CI with Nova Auto-Fix
+    local TOTAL=6
 
-on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
+    step 1 $TOTAL "🧹" "Create fresh test environment"
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
+    # Create completely isolated test directory
+    FRESH_TEST_DIR="/tmp/nova-fresh-test-$(date +%Y%m%d-%H%M%S)"
+    echo "✓ Fresh test directory: $FRESH_TEST_DIR"
+    mkdir -p "$FRESH_TEST_DIR"
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+    step 2 $TOTAL "📄" "Copy essential files only"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+    # Copy only the files that would be in a fresh download
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install -U pip
-          python -m pip install pytest
+    # Copy main script
+    cp "$SCRIPT_DIR/quickstart-cli.sh" "$FRESH_TEST_DIR/"
+    echo "✓ Copied quickstart-cli.sh"
 
-      - name: Run tests (initial)
-        id: pytest_initial
-        continue-on-error: true
-        run: |
-          pytest -v
-          echo "passed=$([[ $? -eq 0 ]] && echo true || echo false)" >> $GITHUB_OUTPUT
-
-      - name: Install Nova CI-Rescue
-        if: steps.pytest_initial.outputs.passed == 'false'
-        env:
-          CLOUDSMITH_ENTITLEMENT: ${{ secrets.CLOUDSMITH_ENTITLEMENT }}
-        run: |
-          echo "🚀 Installing Nova CI-Rescue..."
-          if [ -z "${CLOUDSMITH_ENTITLEMENT}" ]; then
-            echo "CLOUDSMITH_ENTITLEMENT secret is required" >&2
-            exit 1
-          fi
-          CLOUDSMITH_URL="https://dl.cloudsmith.io/${CLOUDSMITH_ENTITLEMENT}/nova/nova-ci-rescue/python/simple/"
-          python -m pip install -U --no-cache-dir --force-reinstall nova-ci-rescue \
-            --index-url "${CLOUDSMITH_URL}" \
-            --extra-index-url "https://pypi.org/simple" --quiet
-          echo "✅ Nova CI-Rescue installed successfully"
-
-      - name: Nova auto-fix
-        if: steps.pytest_initial.outputs.passed == 'false'
-        env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: |
-          echo "🤖 Nova CI-Rescue: Attempting to fix failing tests..."
-          nova fix --quiet --max-iters 3
-          echo "✅ Nova completed fixing process"
-
-      - name: Run tests (after fix)
-        if: steps.pytest_initial.outputs.passed == 'false'
-        run: |
-          pytest -v
-YAML
-
-    if [ "$DEMO_MODE" = "branch_only" ]; then
-        # Prevent staging large local artifacts
-        if [ ! -f .gitignore ] || ! grep -q '^\.venv/' .gitignore; then
-            echo ".venv/" >> .gitignore
-        fi
-        git add .github/workflows/ci.yml calculator.py test_calculator.py .gitignore
+    # Copy scripts directory if it exists
+    if [ -d "$SCRIPT_DIR/scripts" ]; then
+        cp -r "$SCRIPT_DIR/scripts" "$FRESH_TEST_DIR/"
+        echo "✓ Copied scripts directory"
     else
-        git add .
+        echo "⚠️  Scripts directory not found at $SCRIPT_DIR/scripts"
     fi
-    git commit -m "Initial commit: failing calculator with Nova CI workflow"
-    echo "✓ GitHub Actions workflow created"
 
-    if [ -z "${BRANCH_NAME:-}" ]; then
-        local current_branch
-        current_branch=$(git rev-parse --abbrev-ref HEAD)
-        if [[ "$current_branch" = "HEAD" ]]; then
-            BRANCH_NAME="demo/nova-fix-$(date +%s)"
-            git switch -c "$BRANCH_NAME"
-        elif [[ "$current_branch" =~ ^(main|master)$ ]]; then
-            BRANCH_NAME="demo/nova-fix-$(date +%s)"
-            git switch -c "$BRANCH_NAME"
-        else
-            BRANCH_NAME="$current_branch"
+    # Copy gitignore and other essential files if they exist
+    for file in .gitignore README.md; do
+        if [ -f "$SCRIPT_DIR/$file" ]; then
+            cp "$SCRIPT_DIR/$file" "$FRESH_TEST_DIR/"
+            echo "✓ Copied $file"
         fi
+    done
+
+    step 3 $TOTAL "🧽" "Clear environment variables"
+
+    # Clear potentially interfering environment variables but preserve essential ones
+    PRESERVED_OPENAI_API_KEY="$OPENAI_API_KEY"
+    PRESERVED_CLOUDSMITH_ENTITLEMENT="$CLOUDSMITH_ENTITLEMENT"
+
+    # List of variables to clear for fresh testing
+    VARS_TO_CLEAR="GH_TOKEN GITHUB_TOKEN NOVA_GH_OWNER NOVA_DEFAULT_GITHUB_OWNER"
+    VARS_TO_CLEAR="$VARS_TO_CLEAR NOVA_PUBLIC NOVA_STRICT_GH NOVA_BROWSER_MODE"
+    VARS_TO_CLEAR="$VARS_TO_CLEAR CLOUDSMITH_TOKEN OPENAI_ENTITLEMENT_TOKEN"
+
+    echo "Clearing environment variables that might affect fresh testing:"
+    for var in $VARS_TO_CLEAR; do
+        if [ -n "${!var:-}" ]; then
+            echo "  • Clearing $var"
+            unset "$var"
+        fi
+    done
+
+    step 4 $TOTAL "🎯" "Choose test mode"
+
+    echo "Fresh environment ready. Choose what to test:"
+    echo
+    echo "  1) Local demo (test local Nova functionality)"
+    echo "  2) GitHub demo (test GitHub integration)"
+    echo "  3) Both demos sequentially"
+    echo
+
+    local choice=""
+    if [ -t 0 ]; then
+        printf "Choose 1, 2, or 3 [ENTER=1]: "
+        read -r choice
+        choice="${choice:-1}"
+    else
+        echo "Non-interactive mode: defaulting to local demo"
+        choice="1"
     fi
 
-    step 6 $TOTAL "🔎" "Run first CI (expected to fail)"
+    step 5 $TOTAL "🚀" "Run fresh test"
 
-    case "$DEMO_MODE" in
-        "new_repo"|"branch_only")
-            if ! push_branches_and_open_pr; then
-                echo "GitHub demo prerequisites not satisfied; switching to local simulation."
-                DEMO_MODE="local_only"
-                return 2
-            fi
+    # Change to fresh directory and run test
+    cd "$FRESH_TEST_DIR"
+    echo "Working directory: $PWD"
+    echo "Files available:"
+    ls -la
+    echo
+
+    # Set environment variables for the fresh test
+    export OPENAI_API_KEY="$PRESERVED_OPENAI_API_KEY"
+    export CLOUDSMITH_ENTITLEMENT="$PRESERVED_CLOUDSMITH_ENTITLEMENT"
+    export NOVA_FRESH_TEST=1  # Flag to indicate this is a fresh test
+
+    case "$choice" in
+        1)
+            echo "Running fresh local demo..."
+            bash ./quickstart-cli.sh --local
             ;;
-        "local_only")
-            echo "✓ Running local simulation (no GitHub push)"
-            echo "This will demonstrate Nova fixing tests locally instead of in CI"
+        2)
+            echo "Running fresh GitHub demo..."
+            bash ./quickstart-cli.sh --github
             ;;
-    esac
-
-    step 7 $TOTAL "🤖" "Nova auto‑fix in CI"
-
-    case "$DEMO_MODE" in
-        "new_repo"|"branch_only")
-            # Wait a moment for CI to start
-            echo "Waiting for CI to start..."
-            sleep 10
-
-            # Monitor the workflow run
-            echo "Monitoring workflow run..."
-            RUN_ID=""
-            local -a repo_flag=()
-            if [ -n "$REPO_FULL_NAME" ]; then
-                repo_flag=(--repo "$REPO_FULL_NAME")
-            fi
-            RUN_ID=$(gh run list "${repo_flag[@]}" --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || echo "")
-
-            if [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ]; then
-                echo "Workflow run ID: $RUN_ID"
-                if [ "$DEMO_MODE" = "new_repo" ]; then
-                    echo "You can watch the progress at:"
-                    echo "https://github.com/${GITHUB_USER}/$REPO_NAME/actions/runs/$RUN_ID"
-                elif [ -n "$PR_URL" ]; then
-                    echo "You can watch the progress in the PR:"
-                    echo "$PR_URL"
-                fi
-
-                # Wait for the run to complete (with timeout)
-                echo "Waiting for workflow to complete (up to ${NOVA_WATCH_TIMEOUT}s)..."
-                echo "Streaming live output from GitHub Actions..."
-                echo
-                watch_workflow_with_timeout "$RUN_ID" "$NOVA_WATCH_TIMEOUT" "$REPO_FULL_NAME"
-            else
-                echo "⚠️  No workflow run detected yet. Check GitHub Actions manually."
-                if [ "$DEMO_MODE" = "new_repo" ]; then
-                    echo "Actions URL: https://github.com/${GITHUB_USER}/$REPO_NAME/actions"
-                elif [ -n "$PR_URL" ]; then
-                    echo "PR URL: $PR_URL"
-                fi
-            fi
-            ;;
-        "local_only")
-            echo "Simulating local Nova fix..."
-
-            # Run tests to show failure
-            echo "Running initial tests (expected to fail):"
-            python3 -m pytest test_calculator.py -v || true
-
+        3)
+            echo "Running fresh local demo first..."
+            bash ./quickstart-cli.sh --local
             echo
-            echo "🤖 Running Nova fix locally..."
-            if command -v nova >/dev/null 2>&1; then
-                nova fix --quiet --max-iters 3 --demo-mode || true
-            else
-                echo "⚠️  Nova not available, simulating fix..."
-                # Apply a simple fix to demonstrate
-                sed -i.bak 's/return a - b/return a + b/' calculator.py
-                sed -i.bak 's/return a + b/return a * b/' calculator.py
-                sed -i.bak 's/return a \* b/return a ** b/' calculator.py
-            fi
-
-            echo "✓ Nova fix simulation completed"
+            echo "Now running fresh GitHub demo..."
+            bash ./quickstart-cli.sh --github
+            ;;
+        *)
+            echo "Invalid choice: $choice. Running local demo as fallback."
+            bash ./quickstart-cli.sh --local
             ;;
     esac
 
-    step 8 $TOTAL "✅" "Verify green build and summarize"
+    test_exit_code=$?
 
-    # Check final status
-    local -a final_repo_flag=()
-    if [ -n "$REPO_FULL_NAME" ]; then
-        final_repo_flag=(--repo "$REPO_FULL_NAME")
-    fi
-    FINAL_STATUS=$(gh run list "${final_repo_flag[@]}" --limit 1 --json conclusion --jq '.[0].conclusion')
+    step 6 $TOTAL "🎉" "Fresh test complete"
 
-    echo
-    if [ "$FINAL_STATUS" = "success" ]; then
-        echo -e "${GREEN}🎉 Success! Nova fixed the failing tests automatically${NC}"
+    echo "Fresh test directory: $FRESH_TEST_DIR"
+
+    if [ $test_exit_code -eq 0 ]; then
+        echo -e "${GREEN}✅ Fresh environment test passed!${NC}"
+        echo "The quickstart works correctly in a clean download environment."
     else
-        echo -e "${YELLOW}⚠️ Workflow status: $FINAL_STATUS${NC}"
-        echo "Check the workflow logs for details"
+        echo -e "${YELLOW}⚠️ Fresh environment test had issues (exit code: $test_exit_code)${NC}"
+        echo "This might indicate problems that new users would encounter."
     fi
 
-    # Show repository URL
-    REPO_URL="https://github.com/${GITHUB_USER}/$REPO_NAME"
     echo
-    echo -e "${BOLD}Demo Repository:${NC} $REPO_URL"
-    echo -e "${BOLD}Actions:${NC} $REPO_URL/actions"
+    echo -e "${DIM}Tip: The test directory is preserved for inspection: $FRESH_TEST_DIR${NC}"
 
-    echo
-    echo -e "${GREEN}✓ GitHub Actions demo complete!${NC}"
+    return $test_exit_code
 }
 
 run_rescue_campaign() {
@@ -2155,9 +1919,34 @@ DEMO_DIR="/tmp/nova-demo-$(date +%s)"
 mkdir -p "$DEMO_DIR"
 cd "$DEMO_DIR"
 
+# Choose Python ≥3.10 for the virtualenv
+choose_python_bin() {
+  if [ -n "${NOVA_PYTHON_BIN:-}" ]; then
+    if command -v "${NOVA_PYTHON_BIN}" >/dev/null 2>&1 && "${NOVA_PYTHON_BIN}" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+      echo "${NOVA_PYTHON_BIN}"
+      return 0
+    fi
+  fi
+
+  for candidate in python3.12 python3.11 python3.10 python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+PY_BIN=$(choose_python_bin)
+if [ -z "$PY_BIN" ]; then
+  echo "✗ Python 3.10+ is required for the demo. Install with 'brew install python@3.12' or place it on PATH." >&2
+  exit 1
+fi
+
 # Create virtual environment
-python3 -m venv .venv
+"$PY_BIN" -m venv .venv
 source .venv/bin/activate
+PY_RUN=python
 
 step 2 "$TOTAL" "🚀" "Install tooling and Nova"
 # Install Nova (always latest) with Cloudsmith entitlement; allow deps from PyPI
@@ -2216,7 +2005,7 @@ if [ -z "${ENT:-}" ]; then
 fi
 
 export PIP_DISABLE_PIP_VERSION_CHECK=1
-python3 -m pip install -U pip --no-python-version-warning >/dev/null 2>&1 || true
+"$PY_RUN" -m pip install -U pip --no-python-version-warning >/dev/null 2>&1 || true
 
 if [ -n "${ENT:-}" ]; then
   export OPENAI_ENTITLEMENT_TOKEN="$ENT"
@@ -2231,9 +2020,9 @@ if [ -n "${ENT:-}" ]; then
     fi
   fi
   if [ "$FALLBACK" -eq 0 ]; then
-    if ! python3 -m pip install -v --index-url "$NOVA_INDEX_URL" --extra-index-url "https://pypi.org/simple" nova-ci-rescue; then
+    if ! "$PY_RUN" -m pip install -v --index-url "$NOVA_INDEX_URL" --extra-index-url "https://pypi.org/simple" nova-ci-rescue; then
       echo "First attempt failed; retrying with underscore-normalized name…"
-      if ! python3 -m pip install -v --index-url "$NOVA_INDEX_URL" --extra-index-url "https://pypi.org/simple" nova_ci_rescue; then
+      if ! "$PY_RUN" -m pip install -v --index-url "$NOVA_INDEX_URL" --extra-index-url "https://pypi.org/simple" nova_ci_rescue; then
         echo "Warning: Could not install from Cloudsmith; will fall back to PyPI."
         FALLBACK=1
       fi
@@ -2263,7 +2052,7 @@ if [ "${FALLBACK:-0}" -eq 1 ]; then
 fi
 
 # Always install latest test tooling quietly
-python3 -m pip install -U black flake8 mypy requests openai pytest pytest-json-report pytest-cov
+"$PY_RUN" -m pip install -U black flake8 mypy requests openai pytest pytest-json-report pytest-cov
 
 
 step 3 "$TOTAL" "🧪" "Seed calculator with failing tests"
@@ -2414,7 +2203,9 @@ EOF
 git init -q
 git config user.email "demo@nova.ai"
 git config user.name "Demo"
-git add .
+# Add gitignore first to prevent adding .venv
+echo ".venv/" > .gitignore
+git add calculator.py test_calculator.py .gitignore
 git commit -q -m "Initial commit"
 
 step 4 "$TOTAL" "🔎" "Run tests (expected to fail)"
@@ -2461,7 +2252,7 @@ set -e
 
 if [ $NOVA_STATUS -ne 0 ]; then
   echo -e "\n⚠️  AI patch failed. Applying offline fix..."
-  python3 - <<'PY'
+  "$PY_RUN" - <<'PY'
 from pathlib import Path
 
 correct = '''
@@ -2823,21 +2614,26 @@ run_cli_mode_unified() {
     require_env_or_die OPENAI_API_KEY "Set it in your shell or in .env"
     require_env_or_die CLOUDSMITH_ENTITLEMENT "Set it in your shell or in .env"
 
+    if ! ensure_python_bin; then
+        exit 1
+    fi
+
     local demo_dir
     demo_dir="/tmp/nova-cli-demo-$(date +%s)"
     mkdir -p "$demo_dir"
     cd "$demo_dir"
 
-    python3 -m venv .venv
+    "${NOVA_PYTHON_BIN}" -m venv .venv
     . .venv/bin/activate
+    local PY_RUN=python
 
     export PIP_DISABLE_PIP_VERSION_CHECK=1
-    python3 -m pip install -U pip --no-python-version-warning >/dev/null 2>&1 || true
+    "$PY_RUN" -m pip install -U pip --no-python-version-warning >/dev/null 2>&1 || true
 
     local INDEX_URL
     INDEX_URL="https://dl.cloudsmith.io/${CLOUDSMITH_ENTITLEMENT}/nova/nova-ci-rescue/python/simple/"
     echo "Installing nova-ci-rescue from Cloudsmith…"
-    if ! python3 -m pip install -U --no-cache-dir nova-ci-rescue \
+    if ! "$PY_RUN" -m pip install -U --no-cache-dir nova-ci-rescue \
       --index-url "$INDEX_URL" \
       --extra-index-url "https://pypi.org/simple"; then
         echo "ERROR: Failed to install nova-ci-rescue from Cloudsmith."
@@ -2846,7 +2642,7 @@ run_cli_mode_unified() {
     fi
 
     # Test tooling
-    python3 -m pip install -U pytest >/dev/null 2>&1 || true
+    "$PY_RUN" -m pip install -U pytest >/dev/null 2>&1 || true
 
     # Minimal buggy calculator + tests
     cat > calculator.py << 'EOF_CLI_CALC'
@@ -2876,7 +2672,9 @@ EOF_CLI_TEST
     git init -q
     git config user.email "demo@nova.ai"
     git config user.name "Nova Demo"
-    git add .
+    # Add gitignore first to prevent adding .venv
+    echo ".venv/" > .gitignore
+    git add calculator.py test_calculator.py .gitignore
     git commit -q -m "init failing calculator"
 
     echo "Running pytest (expected to fail)…"
@@ -3008,6 +2806,7 @@ case "${1:-}" in
         echo "  --ci          Generate GitHub Actions workflow in current repo"
         echo "  --local       Run local demo directly"
         echo "  --github      Run GitHub Actions demo directly"
+        echo "  --fresh       Test in fresh environment (simulates clean download)"
         echo "  --campaign    Start 100 PR Rescue campaign mode"
         echo "  --verbose     Show detailed output"
         echo "  --no-color    Disable ANSI colors in output"
@@ -3029,6 +2828,8 @@ case "${1:-}" in
         show_welcome; setup_logging; check_requirements || exit 1; cache_secret OPENAI_API_KEY "Enter your OpenAI API key (sk-...)"; cache_secret CLOUDSMITH_ENTITLEMENT "Enter your entitlement token"; export CLOUDSMITH_TOKEN="${CLOUDSMITH_ENTITLEMENT}"; export OPENAI_ENTITLEMENT_TOKEN="${CLOUDSMITH_ENTITLEMENT}"; shift; run_local_demo "$@";;
     --github)
         show_welcome; setup_logging; check_requirements || exit 1; cache_secret OPENAI_API_KEY "Enter your OpenAI API key (sk-...)"; cache_secret CLOUDSMITH_ENTITLEMENT "Enter your entitlement token"; export CLOUDSMITH_TOKEN="${CLOUDSMITH_ENTITLEMENT}"; export OPENAI_ENTITLEMENT_TOKEN="${CLOUDSMITH_ENTITLEMENT}"; shift; run_github_demo "$@";;
+    --fresh)
+        show_welcome; setup_logging; check_requirements || exit 1; cache_secret OPENAI_API_KEY "Enter your OpenAI API key (sk-...)"; cache_secret CLOUDSMITH_ENTITLEMENT "Enter your entitlement token"; export CLOUDSMITH_TOKEN="${CLOUDSMITH_ENTITLEMENT}"; export OPENAI_ENTITLEMENT_TOKEN="${CLOUDSMITH_ENTITLEMENT}"; shift; run_fresh_test "$@";;
     --campaign)
         show_welcome; setup_logging; check_requirements || exit 1; cache_secret OPENAI_API_KEY "Enter your OpenAI API key (sk-...)"; cache_secret CLOUDSMITH_ENTITLEMENT "Enter your entitlement token"; export CLOUDSMITH_TOKEN="${CLOUDSMITH_ENTITLEMENT}"; export OPENAI_ENTITLEMENT_TOKEN="${CLOUDSMITH_ENTITLEMENT}"; shift; run_rescue_campaign "$@";;
     *)

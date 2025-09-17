@@ -5,7 +5,8 @@
 set -Eeuo pipefail
 
 # Mirror output to the user's terminal when stdout is captured
-if [ ! -t 1 ] && [ -e /dev/tty ] && [ -w /dev/tty ]; then
+# Skip this when called with --skip-setup to avoid duplicate output
+if [ ! -t 1 ] && [ -e /dev/tty ] && [ -w /dev/tty ] && [ "${SKIP_SETUP:-false}" != "true" ]; then
     exec > >(tee /dev/tty)
     exec 2> >(tee /dev/tty >&2)
 fi
@@ -27,6 +28,8 @@ REPO_NAME=""
 ORG_OR_USER=""
 PUBLIC=false
 WORKFLOW_OVERRIDE=""
+SKIP_SETUP="${SKIP_SETUP:-false}"
+PY_RUNTIME_BIN="${NOVA_PYTHON_BIN:-}"
 
 for arg in "$@"; do
     case $arg in
@@ -38,6 +41,7 @@ for arg in "$@"; do
         --repo=*) REPO_NAME="${arg#*=}"; shift ;;
         --org=*) ORG_OR_USER="${arg#*=}"; shift ;;
         --workflow=*) WORKFLOW_OVERRIDE="${arg#*=}"; shift ;;
+        --skip-setup) SKIP_SETUP=true; shift ;;
         -h|--help)
             echo "Nova CI-Rescue GitHub Quickstart"
             echo ""
@@ -85,6 +89,34 @@ if [ "$BROWSER_FLAG_SET" = false ]; then
             ;;
     esac
 fi
+
+select_python_bin() {
+    if [ -n "${NOVA_PYTHON_BIN:-}" ] && command -v "${NOVA_PYTHON_BIN}" >/dev/null 2>&1; then
+        if "${NOVA_PYTHON_BIN}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+            PY_RUNTIME_BIN="${NOVA_PYTHON_BIN}"
+            return 0
+        fi
+    fi
+
+    local candidate
+    for candidate in python3.13 python3.12 python3.11 python3.10 python3 python; do
+        if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+            NOVA_PYTHON_BIN="$candidate"
+            export NOVA_PYTHON_BIN
+            PY_RUNTIME_BIN="$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+require_python_bin() {
+    if select_python_bin; then
+        return 0
+    fi
+    echo "✗ Python 3.10+ is required for this GitHub demo. Install a newer Python (e.g. 'brew install python@3.12') and rerun." >&2
+    return 1
+}
 
 maybe_open_url() {
     local url="$1"
@@ -191,7 +223,7 @@ main() {
     detect_terminal; setup_visuals; banner
 
     # Dependencies
-    for c in gh git python3; do need "$c"; done
+    for c in gh git; do need "$c"; done
     
     # Verify GitHub authentication
     if ! gh auth status >/dev/null 2>&1; then
@@ -272,79 +304,82 @@ main() {
         ENT=""
     fi
 
-    # Workspace
-    step 1 7 "Create isolated workspace" "$PACKAGE"
-    WORKDIR="/tmp/$REPO_NAME"; rm -rf "$WORKDIR" 2>/dev/null || true; mkdir -p "$WORKDIR"; cd "$WORKDIR"
-    ok "Workspace: $WORKDIR"
+    # Skip setup steps if already done by main quickstart script
+    if [ "$SKIP_SETUP" != "true" ]; then
+        # Workspace
+        step 1 7 "Create isolated workspace" "$PACKAGE"
+        WORKDIR="/tmp/$REPO_NAME"; rm -rf "$WORKDIR" 2>/dev/null || true; mkdir -p "$WORKDIR"; cd "$WORKDIR"
+        ok "Workspace: $WORKDIR"
 
-    # Create virtual environment and install Nova
-    step 2 7 "Install Nova CI-Rescue" "$ROCKET"
-    python3 -m venv .venv && source .venv/bin/activate
-    python3 -m pip install --quiet --upgrade pip
+        # Create virtual environment and install Nova
+        step 2 7 "Install Nova CI-Rescue" "$ROCKET"
+        "$PY_RUNTIME_BIN" -m venv .venv
+        source .venv/bin/activate
+        PY_CMD=python
+        "$PY_CMD" -m pip install --quiet --upgrade pip
 
-    INSTALL_PACKAGES=(nova-ci-rescue pytest requests openai)
-    INSTALL_SUCCESS=0
+        INSTALL_PACKAGES=(nova-ci-rescue pytest requests openai)
+        INSTALL_SUCCESS=0
 
-    echo "Installing nova-ci-rescue from PyPI..."
-    set +e
-    python3 -m pip install -U --no-cache-dir --force-reinstall \
-        "${INSTALL_PACKAGES[@]}" \
-        --quiet >/dev/null 2>&1
-    INSTALL_STATUS=$?
-    set -e
-
-    if [ ${INSTALL_STATUS} -eq 0 ]; then
-        INSTALL_SUCCESS=1
-        echo "✓ Installed from PyPI"
-    else
-        echo "⚠️  PyPI install failed; trying underscore variant..."
+        echo "Installing nova-ci-rescue from PyPI..."
         set +e
-        python3 -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue \
-            --quiet >/dev/null 2>&1
+        "$PY_CMD" -m pip install -U --no-cache-dir --force-reinstall             "${INSTALL_PACKAGES[@]}"             --quiet >/dev/null 2>&1
         INSTALL_STATUS=$?
         set -e
-        if [ ${INSTALL_STATUS} -eq 0 ]; then
-            INSTALL_SUCCESS=1
-            echo "✓ Installed underscore variant from PyPI"
-        fi
-    fi
 
-    if [ ${INSTALL_SUCCESS} -ne 1 ] && [ -n "${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-}}" ]; then
-        CLOUDSMITH_URL="https://dl.cloudsmith.io/${CLOUDSMITH_ENTITLEMENT}/nova/nova-ci-rescue/python/simple/"
-        echo "PyPI failed; trying Cloudsmith feed..."
-        set +e
-        python3 -m pip install -U --no-cache-dir --force-reinstall \
-            "${INSTALL_PACKAGES[@]}" \
-            --index-url "$CLOUDSMITH_URL" \
-            --extra-index-url "https://pypi.org/simple" \
-            --quiet >/dev/null 2>&1
-        INSTALL_STATUS=$?
-        set -e
         if [ ${INSTALL_STATUS} -eq 0 ]; then
             INSTALL_SUCCESS=1
-            echo "✓ Installed from Cloudsmith"
+            echo "✓ Installed from PyPI"
         else
-            echo "⚠️  Cloudsmith install failed; trying underscore variant..."
+            echo "⚠️  PyPI install failed; trying underscore variant..."
             set +e
-            python3 -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue \
-                --index-url "$CLOUDSMITH_URL" \
-                --extra-index-url "https://pypi.org/simple" \
-                --quiet >/dev/null 2>&1
+            "$PY_CMD" -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue                 --quiet >/dev/null 2>&1
             INSTALL_STATUS=$?
             set -e
             if [ ${INSTALL_STATUS} -eq 0 ]; then
                 INSTALL_SUCCESS=1
-                echo "✓ Installed underscore variant from Cloudsmith"
+                echo "✓ Installed underscore variant from PyPI"
             fi
         fi
+
+        if [ ${INSTALL_SUCCESS} -ne 1 ] && [ -n "${CLOUDSMITH_ENTITLEMENT:-${CLOUDSMITH_TOKEN:-}}" ]; then
+            CLOUDSMITH_URL="https://dl.cloudsmith.io/${CLOUDSMITH_ENTITLEMENT}/nova/nova-ci-rescue/python/simple/"
+            echo "PyPI failed; trying Cloudsmith feed..."
+            set +e
+            "$PY_CMD" -m pip install -U --no-cache-dir --force-reinstall                 "${INSTALL_PACKAGES[@]}"                 --index-url "$CLOUDSMITH_URL"                 --extra-index-url "https://pypi.org/simple"                 --quiet >/dev/null 2>&1
+            INSTALL_STATUS=$?
+            set -e
+            if [ ${INSTALL_STATUS} -eq 0 ]; then
+                INSTALL_SUCCESS=1
+                echo "✓ Installed from Cloudsmith"
+            else
+                echo "⚠️  Cloudsmith install failed; trying underscore variant..."
+                set +e
+                "$PY_CMD" -m pip install -U --no-cache-dir --force-reinstall nova_ci_rescue                     --index-url "$CLOUDSMITH_URL"                     --extra-index-url "https://pypi.org/simple"                     --quiet >/dev/null 2>&1
+                INSTALL_STATUS=$?
+                set -e
+                if [ ${INSTALL_STATUS} -eq 0 ]; then
+                    INSTALL_SUCCESS=1
+                    echo "✓ Installed underscore variant from Cloudsmith"
+                fi
+            fi
+        fi
+
+        if [ ${INSTALL_SUCCESS} -ne 1 ]; then
+            err "Nova install failed."
+            echo "  - Check your network connection or provide CLOUDSMITH_ENTITLEMENT for private feed access."
+            exit 1
+        fi
+        ok "Nova installed"
+    else
+        # Setup was skipped - we're already in the right workspace with Nova installed
+        info "Skipping workspace and Nova installation (already done by main script)"
+        # Set WORKDIR to current directory since we're already in the workspace
+        WORKDIR="$PWD"
     fi
 
-    if [ ${INSTALL_SUCCESS} -ne 1 ]; then
-        err "Nova install failed."
-        echo "  - Check your network connection or provide CLOUDSMITH_ENTITLEMENT for private feed access."
-        exit 1
-    fi
-    ok "Nova installed"
+    PY_CMD=${PY_CMD:-python}
+
 
     # Seed demo content with WORKING RAG Top-K retriever
     step 3 7 "Create working retriever project" "$BRAIN"
@@ -479,8 +514,15 @@ STICKY
     DYN_INDEX_URL=""
     if [ -n "$ENT" ]; then DYN_INDEX_URL="https://dl.cloudsmith.io/${ENT}/nova/nova-ci-rescue/python/simple/"; fi
     if [ -n "$CI_TEMPLATE" ] && [ -f "$CI_TEMPLATE" ]; then
-        cp "$CI_TEMPLATE" .github/workflows/nova.yml
-        ok "Workflow installed from template: $CI_TEMPLATE"
+        local workflow_dest=".github/workflows/nova.yml"
+        if [ -f "$workflow_dest" ] && [ "$CI_TEMPLATE" -ef "$workflow_dest" ]; then
+            ok "Workflow already present at $workflow_dest"
+        elif [ -f "$workflow_dest" ] && cmp -s "$CI_TEMPLATE" "$workflow_dest"; then
+            ok "Workflow already matches template: $CI_TEMPLATE"
+        else
+            cp "$CI_TEMPLATE" "$workflow_dest"
+            ok "Workflow installed from template: $CI_TEMPLATE"
+        fi
     else
         cat > .github/workflows/nova.yml <<'YAML'
 name: Nova Demo CI
@@ -646,6 +688,7 @@ EOF
     git config user.email "demo@joinnova.com"
     # Ensure ephemeral outputs are ignored by default
     cat > .gitignore <<'EOF'
+.venv/
 .nova/
 test-results.json
 __pycache__/
