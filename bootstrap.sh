@@ -2,7 +2,7 @@
 set -euo pipefail
 
 RELEASE="v0.1.0"
-BASE="https://github.com/novasolve/internal/releases/download/${RELEASE}"
+BASE="https://github.com/nova-ci-rescue/nova-quickstart-payload/releases/download/${RELEASE}"
 ARCHIVE="/tmp/nova-quickstart-${RELEASE}.tar.gz"
 CHECKSUM="/tmp/nova-quickstart-${RELEASE}.sha256"
 
