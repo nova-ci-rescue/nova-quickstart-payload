@@ -841,9 +841,11 @@ EOF
     
     # Create a feature branch with broken retriever code
     BRANCH_NAME="fix/retriever-bugs-$(date +%s)"
+    info "Creating branch: $BRANCH_NAME"
     git checkout -b "$BRANCH_NAME"
-    
+
     # Break the retriever with subtle scoring bugs
+    info "Writing broken retriever.py..."
     cat > src/rag/retriever.py << 'EOF'
 from typing import Any, Callable, List, Sequence, Tuple
 
@@ -900,8 +902,10 @@ def retrieve_top_k(query: str,
     results.sort(key=lambda t: (-t[2], t[0]))
     return results[:k]
 EOF
-    
+
+    info "Adding and committing broken retriever..."
     git add src/rag/retriever.py
+    git status
     git commit -m "feat: introduce retriever issues for Nova demo"
     
     git push -u origin "$BRANCH_NAME"
