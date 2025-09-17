@@ -1684,7 +1684,7 @@ run_github_demo() {
     export NO_BROWSER
     export NOVA_BROWSER_MODE
 
-    SKIP_SETUP=true NOVA_DISABLE_TEE=1 bash "$GITHUB_SCRIPT" "$@"
+    NOVA_DISABLE_TEE=1 bash "$GITHUB_SCRIPT" "$@"
     local exit_code=$?
 
     if [ $exit_code -eq 0 ]; then

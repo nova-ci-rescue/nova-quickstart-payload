@@ -948,7 +948,7 @@ EOF
     # Create PR
     info "Creating PR with broken retriever..."
     info "Using repo: $FULL_NAME, branch: $BRANCH_NAME"
-    set +e  # Temporarily allow errors to capture output
+    set +eo pipefail  # Temporarily allow errors and pipe failures to capture output
     PR_OUTPUT=$(gh pr create \
         --title "Demo: Top-K retriever changes (intentionally buggy)" \
         --body "This PR modifies our Top-K retriever to demonstrate Nova's CI auto-fix.
@@ -965,7 +965,7 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
         --head "$BRANCH_NAME" \
         -R "$FULL_NAME" 2>&1)
     PR_EXIT_CODE=$?
-    set -e
+    set -eo pipefail  # Re-enable error handling and pipefail
     info "PR creation exit code: $PR_EXIT_CODE"
 
     # Extract PR URL from output
@@ -979,7 +979,7 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
         echo "$PR_OUTPUT"
         echo
         info "Attempting alternative PR creation..."
-        set +e
+        set +eo pipefail
         local pr_alt=""
         if pr_alt=$(gh pr create \
             --title "Demo: Top-K retriever changes (intentionally buggy)" \
@@ -1011,7 +1011,7 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
             info "https://github.com/$FULL_NAME/compare/main...$BRANCH_NAME"
             PR_URL="https://github.com/$FULL_NAME/compare/main...$BRANCH_NAME"
         fi
-        set -e
+        set -eo pipefail
     fi
 
     if [ -z "$PR_URL" ]; then
