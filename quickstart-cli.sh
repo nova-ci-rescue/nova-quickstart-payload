@@ -1684,10 +1684,7 @@ run_github_demo() {
     export NO_BROWSER
     export NOVA_BROWSER_MODE
 
-    # Run the GitHub script with skip-setup flag
-    echo "Executing: bash \"$GITHUB_SCRIPT\" --skip-setup"
-    export SKIP_SETUP=true
-    bash "$GITHUB_SCRIPT" --skip-setup "$@"
+    SKIP_SETUP=true NOVA_DISABLE_TEE=1 bash "$GITHUB_SCRIPT" "$@"
     local exit_code=$?
 
     if [ $exit_code -eq 0 ]; then

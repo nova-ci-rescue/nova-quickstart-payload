@@ -6,7 +6,7 @@ set -Eeuo pipefail
 
 # Mirror output to the user's terminal when stdout is captured
 # Skip this when called with --skip-setup to avoid duplicate output
-if [ ! -t 1 ] && [ -e /dev/tty ] && [ -w /dev/tty ] && [ "${SKIP_SETUP:-false}" != "true" ]; then
+if [ -z "${NOVA_DISABLE_TEE:-}" ] && [ ! -t 1 ] && [ -e /dev/tty ] && [ -w /dev/tty ] && [ "${SKIP_SETUP:-false}" != "true" ]; then
     exec > >(tee /dev/tty)
     exec 2> >(tee /dev/tty >&2)
 fi
