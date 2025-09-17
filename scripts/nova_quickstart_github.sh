@@ -175,6 +175,27 @@ open_url() {
     echo "Open this URL in your browser: $url"
 }
 
+safe_copy_file() {
+    local src="$1" dest="$2"
+    local tmp status
+    tmp="$(mktemp 2>/dev/null || echo "/tmp/nova-quickstart-cp.$$")"
+    set +e
+    cp "$src" "$dest" 2>"$tmp"
+    status=$?
+    set -e
+    if [ $status -eq 0 ]; then
+        rm -f "$tmp"
+        return 0
+    fi
+    if grep -q "are identical" "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        return 0
+    fi
+    cat "$tmp" >&2
+    rm -f "$tmp"
+    return $status
+}
+
 hr() {
   local char='-'; [ "$CAN_UTF8" = true ] && char='─'
   printf '%*s\n' "${TERM_WIDTH}" '' | tr ' ' "$char"
@@ -515,30 +536,44 @@ STICKY
     if [ -n "$ENT" ]; then DYN_INDEX_URL="https://dl.cloudsmith.io/${ENT}/nova/nova-ci-rescue/python/simple/"; fi
     if [ -n "$CI_TEMPLATE" ] && [ -f "$CI_TEMPLATE" ]; then
         local workflow_dest=".github/workflows/nova.yml"
-        if [ -f "$workflow_dest" ] && [ "$CI_TEMPLATE" -ef "$workflow_dest" ]; then
-            ok "Workflow already present at $workflow_dest"
-        elif [ -f "$workflow_dest" ] && cmp -s "$CI_TEMPLATE" "$workflow_dest"; then
-            ok "Workflow already matches template: $CI_TEMPLATE"
-        else
-            if [ -f "$workflow_dest" ]; then
-                info "Workflow exists but differs from template, updating..."
+        local src_abs="" dest_abs=""
+        local src_dir="" dest_dir=""
+        if [ -f "$CI_TEMPLATE" ]; then
+            src_dir="$(cd "$(dirname "$CI_TEMPLATE")" 2>/dev/null && pwd -P || true)"
+            if [ -n "$src_dir" ]; then
+                src_abs="$src_dir/$(basename "$CI_TEMPLATE")"
             fi
-            local _cp_err
-            _cp_err="$(mktemp 2>/dev/null || echo "/tmp/nova-github-cp.$$")"
-            set +e
-            cp "$CI_TEMPLATE" "$workflow_dest" 2>"$_cp_err"
-            local cp_status=$?
-            set -e
-            if [ $cp_status -eq 0 ]; then
-                ok "Workflow installed from template: $CI_TEMPLATE"
-            elif grep -q "are identical" "$_cp_err" 2>/dev/null; then
+        fi
+        if [ -f "$workflow_dest" ]; then
+            dest_dir="$(cd "$(dirname "$workflow_dest")" 2>/dev/null && pwd -P || true)"
+            if [ -n "$dest_dir" ]; then
+                dest_abs="$dest_dir/$(basename "$workflow_dest")"
+            fi
+        fi
+
+        if [ -f "$workflow_dest" ]; then
+            if [ "$CI_TEMPLATE" -ef "$workflow_dest" ]; then
                 ok "Workflow already present at $workflow_dest"
+            elif [ -n "$src_abs" ] && [ -n "$dest_abs" ] && [ "$src_abs" = "$dest_abs" ]; then
+                ok "Workflow already present at $workflow_dest"
+            elif cmp -s "$CI_TEMPLATE" "$workflow_dest"; then
+                ok "Workflow already matches template: $CI_TEMPLATE"
             else
-                cat "$_cp_err" >&2
-                rm -f "$_cp_err"
-                exit $cp_status
+                info "Workflow exists but differs from template, updating..."
+                if safe_copy_file "$CI_TEMPLATE" "$workflow_dest"; then
+                    ok "Workflow installed from template: $CI_TEMPLATE"
+                else
+                    err "Failed to update workflow from template"
+                    exit 1
+                fi
             fi
-            rm -f "$_cp_err"
+        else
+            if safe_copy_file "$CI_TEMPLATE" "$workflow_dest"; then
+                ok "Workflow installed from template: $CI_TEMPLATE"
+            else
+                err "Failed to install workflow from template"
+                exit 1
+            fi
         fi
     else
         cat > .github/workflows/nova.yml <<'YAML'
