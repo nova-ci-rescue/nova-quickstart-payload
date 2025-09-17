@@ -516,20 +516,29 @@ STICKY
     if [ -n "$CI_TEMPLATE" ] && [ -f "$CI_TEMPLATE" ]; then
         local workflow_dest=".github/workflows/nova.yml"
         if [ -f "$workflow_dest" ] && [ "$CI_TEMPLATE" -ef "$workflow_dest" ]; then
-            ok "Workflow already present at $workflow_dest (same file)"
+            ok "Workflow already present at $workflow_dest"
         elif [ -f "$workflow_dest" ] && cmp -s "$CI_TEMPLATE" "$workflow_dest"; then
             ok "Workflow already matches template: $CI_TEMPLATE"
         else
             if [ -f "$workflow_dest" ]; then
                 info "Workflow exists but differs from template, updating..."
-                cp "$CI_TEMPLATE" "$workflow_dest" 2>/dev/null || {
-                    warn "Could not copy workflow template (files may be identical)"
-                    # Continue without error since the workflow is already present
-                }
-            else
-                cp "$CI_TEMPLATE" "$workflow_dest"
             fi
-            ok "Workflow installed from template: $CI_TEMPLATE"
+            local _cp_err
+            _cp_err="$(mktemp 2>/dev/null || echo "/tmp/nova-github-cp.$$")"
+            set +e
+            cp "$CI_TEMPLATE" "$workflow_dest" 2>"$_cp_err"
+            local cp_status=$?
+            set -e
+            if [ $cp_status -eq 0 ]; then
+                ok "Workflow installed from template: $CI_TEMPLATE"
+            elif grep -q "are identical" "$_cp_err" 2>/dev/null; then
+                ok "Workflow already present at $workflow_dest"
+            else
+                cat "$_cp_err" >&2
+                rm -f "$_cp_err"
+                exit $cp_status
+            fi
+            rm -f "$_cp_err"
         fi
     else
         cat > .github/workflows/nova.yml <<'YAML'
