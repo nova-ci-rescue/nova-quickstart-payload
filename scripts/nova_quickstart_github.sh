@@ -965,7 +965,6 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
         --head "$BRANCH_NAME" \
         -R "$FULL_NAME" 2>&1)
     PR_EXIT_CODE=$?
-    set -eo pipefail  # Re-enable error handling and pipefail
     info "PR creation exit code: $PR_EXIT_CODE"
 
     # Extract PR URL from output
@@ -1015,6 +1014,9 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
         fi
         set -eo pipefail
     fi
+
+    # Re-enable strict error handling after PR creation is handled
+    set -eo pipefail
 
     if [ -z "$PR_URL" ]; then
         warn "Could not determine PR URL, but demo setup completed successfully"
