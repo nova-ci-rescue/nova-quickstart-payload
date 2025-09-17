@@ -899,6 +899,7 @@ EOF
     
     # Create PR
     info "Creating PR with broken retriever..."
+    set +e  # Temporarily allow errors to capture output
     PR_OUTPUT=$(gh pr create \
         --title "Demo: Top-K retriever changes (intentionally buggy)" \
         --body "This PR modifies our Top-K retriever to demonstrate Nova's CI auto-fix.
@@ -914,16 +915,19 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
         --base main \
         --head "$BRANCH_NAME" \
         -R "$FULL_NAME" 2>&1)
+    PR_EXIT_CODE=$?
+    set -e
 
     # Extract PR URL from output
     PR_URL=$(echo "$PR_OUTPUT" | grep -oE 'https://github.com/[^[:space:]]+/pull/[0-9]+' | head -1)
 
-    if [ -z "$PR_URL" ]; then
-        err "Failed to create PR"
-        echo "gh pr create output:"
+    if [ "$PR_EXIT_CODE" -ne 0 ] || [ -z "$PR_URL" ]; then
+        warn "PR creation encountered an issue (exit code: $PR_EXIT_CODE)"
+        info "gh pr create output:"
         echo "$PR_OUTPUT"
         echo
-        echo "Attempting alternative PR creation..."
+        info "Attempting alternative PR creation..."
+        set +e
         local pr_alt=""
         if pr_alt=$(gh pr create \
             --title "Demo: Top-K retriever changes (intentionally buggy)" \
@@ -939,29 +943,44 @@ Nova CI-Rescue will automatically fix these issues in CI.
 Tests will fail initially; Nova will fix them automatically. ✅" \
             --base main \
             --head "$BRANCH_NAME" \
-            --web=false); then
+            --web=false 2>&1); then
             if [ -n "$pr_alt" ]; then
                 PR_URL="$pr_alt"
+                ok "Alternative PR creation succeeded: $PR_URL"
             else
-                err "Alternative PR creation returned no URL"
-                exit 1
+                warn "Alternative PR creation returned no URL"
+                info "Repository and branch created successfully. You can manually create a PR at:"
+                info "https://github.com/$FULL_NAME/compare/main...$BRANCH_NAME"
+                PR_URL="https://github.com/$FULL_NAME/compare/main...$BRANCH_NAME"
             fi
         else
-            err "Alternative PR creation also failed"
-            exit 1
+            warn "Alternative PR creation also failed"
+            info "Repository and branch created successfully. You can manually create a PR at:"
+            info "https://github.com/$FULL_NAME/compare/main...$BRANCH_NAME"
+            PR_URL="https://github.com/$FULL_NAME/compare/main...$BRANCH_NAME"
         fi
+        set -e
     fi
 
     if [ -z "$PR_URL" ]; then
-        err "Unable to determine PR URL after retries"
-        exit 1
+        warn "Could not determine PR URL, but demo setup completed successfully"
+        info "Repository: https://github.com/$FULL_NAME"
+        info "Branch: $BRANCH_NAME"
+        PR_URL="https://github.com/$FULL_NAME"
     fi
 
-    ok "Created PR: $PR_URL"
+    ok "Demo setup completed"
     echo
-    info "PR URL: $PR_URL"
-    maybe_open_url "$PR_URL"
-    info "Waiting for CI to fail and Nova to auto-fix..."
+    info "Repository: https://github.com/$FULL_NAME"
+    if [[ "$PR_URL" == *"/pull/"* ]]; then
+        info "PR URL: $PR_URL"
+        maybe_open_url "$PR_URL"
+        info "Waiting for CI to fail and Nova to auto-fix..."
+    else
+        info "Compare URL: $PR_URL"
+        maybe_open_url "$PR_URL"
+        info "Create a PR from the branch to trigger Nova CI auto-fix"
+    fi
 
     # Monitor for Nova's fix
     echo
