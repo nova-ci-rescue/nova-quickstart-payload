@@ -971,6 +971,8 @@ Tests will fail initially; Nova will fix them automatically. ✅" \
     # Extract PR URL from output
     PR_URL=$(echo "$PR_OUTPUT" | grep -oE 'https://github.com/[^[:space:]]+/pull/[0-9]+' | head -1)
     info "Extracted PR_URL: '$PR_URL'"
+    info "PR_OUTPUT content:"
+    echo "$PR_OUTPUT"
 
     if [ "$PR_EXIT_CODE" -ne 0 ] || [ -z "$PR_URL" ]; then
         info "Entering error handling logic..."
